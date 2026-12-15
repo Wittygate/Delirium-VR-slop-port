@@ -3,12 +3,20 @@
 #define DELIRIUM_PHYSICS_STATIC
 #include "delirium_physics.h"
 #include "vec.h"
+#include "body/dead_blend.h"
 #include "body/skyrim_body.h"
+#include "reactions/deathstyle.h"
+#include "reactions/env.h"
+#include "reactions/ground.h"
+#include "reactions/wounds.h"
 
 #include <SimpleIni.h>
 
 #include <map>
+#include <optional>
+#include <shared_mutex>
 #include <span>
+#include <unordered_set>
 #include <variant>
 
 namespace delirium
@@ -38,6 +46,7 @@ namespace delirium
 		{
 			RE::NiTransform drawn;  // what her skins read
 			RE::NiTransform next;   // the finished pose, drawn from the next render frame on (PublishShown)
+			bool            belowCom{};  // true if this bone hangs below NPC COM (moves with COM in AfterRootMove)
 		};
 		// a bone of hers whose world a physics mod may write after Show (SMP cloth, hair, breasts), and the nearest
 		// bone above it in the copy, which it is drawn from (PhysicsIn)
@@ -50,8 +59,13 @@ namespace delirium
 		std::unordered_map<RE::NiAVObject*, Bone>      bones;
 		std::vector<Follow>                            follow;  // this frame's, parents first
 		std::vector<RE::NiPointer<RE::NiSkinInstance>> skins;
+		std::size_t                                    lastNodeCount{};  // a.drawnWorld.size() at last scan/follow rebuild
+		int                                            scanTick{};       // frames since last 3D skin scan
 		int                                            published{}, held{};  // frames, for the release log
 		bool                                           heldLast{};          // the last Present held her pose back
+		RE::NiTransform                                comWorld{}, topWorld{};  // COM and 3D root as b.next was captured under
+		bool                                           haveComWorld{}, haveTopWorld{};
+		std::atomic<bool>                              writing{ false };  // worker thread is mid-RefreshBones/WriteBones (PhysicsIn skips)
 	};
 
 	class Engine
@@ -107,9 +121,9 @@ namespace delirium
 		void NoKillMoves();  // [Deaths]: Skyrim's killmoves and kill cams off (Delirium plays the death)
 		void AfterAnimation(RE::Actor* a_actor, float a_delta);  // after Skyrim's animation update: steps the physics
 		void AfterPose(RE::Actor* a_actor, bool a_postPhysics);
-		void AfterPoseImpl(RE::Actor* a_actor, bool a_postPhysics);  // right after Skyrim copied its pose into the bones: ours go on
 		void DriveRagdoll(RE::Actor* a_actor, RE::hkbRagdollDriver* a_driver, float a_dt, bool a_after);  // around Skyrim's ragdoll drive
 		static bool Busy();                                     // any body active (cheap, no lock)
+		static bool Tracing() { return g_trace_.load(std::memory_order_relaxed); }
 		bool KeepsDown(RE::Actor* a_actor);                     // Delirium still moves this fallen body: no get-up yet
 		void AfterRootMove(RE::Actor* a_actor);                 // Skyrim just put the 3D root on the actor: our bones stay put
 		// what hit her: an arrow or bolt, or a destruction spell's projectile by its element
@@ -117,10 +131,14 @@ namespace delirium
 		// main thread: a projectile hit a living NPC (game units, units/s; a_exact: a_at is where it went in)
 		// a_sure: brings her in whatever the chance (a spell that staggers, the console)
 		void OnHit(RE::Actor* a_target, const RE::NiPoint3& a_at, const RE::NiPoint3& a_vel, bool a_exact, int a_kind, bool a_channel = false, bool a_sure = false);
-		// any weapon hit on an actor (Actor::ProcessHitData, before Skyrim's): kept as her last hit
-		void OnHitData(RE::Actor* a_target, const RE::HitData& a_hit);
+		// any weapon hit on an actor (Actor::ProcessHitData): before Skyrim's records LastHit / blasts; after runs live melee React
+		void OnHitData(RE::Actor* a_target, const RE::HitData& a_hit, bool a_after, bool a_killed);
+		// before Actor::Stagger: if HoldCombat's synthetic stagger flag is the only reason she looks staggered, drop it
+		// briefly so Skyrim's own immunity checks and perks decide the stagger
+		bool BeginStagger(RE::Actor* a_target);
+		void EndStaggerProbe(RE::Actor* a_target, bool a_started);
 		// Skyrim staggered her (a_started: it really did now): Delirium's push takes the stagger's place on the body
-		void OnStagger(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source, bool a_started);
+		void OnStagger(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source, bool a_started, bool a_probed);
 		void Stagger(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source);  // main thread, a frame later
 		// someone ran into her hard (Skyrim's big bump, before it): true when Delirium plays it (Bump, a frame later) in
 		// place of Skyrim's stumble
@@ -136,19 +154,38 @@ namespace delirium
 		// her, and log what the two sets of bodies did over the next 2 s
 		void Throw(RE::Actor* a_thrown, RE::Actor* a_target, float a_force);
 		void ThrowStep(RE::Actor* a_actor);  // every animation update: the throw being measured
-		// her killing blow (Character::KillImpl, before Skyrim's): true holds the death back, at 1 health, for up to
-		// [Deaths] fDyingTime s: she dies on her feet in Delirium (wounded shot, stagger, collapse), then really dies
+		// her killing blow (Character::KillImpl, before Skyrim's): true when we kill her ourselves (DieOnFeet): dead now,
+		// she dies on her feet in Delirium (wounded shot, stagger, collapse), pinned until she is down
 		bool OnKill(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent, bool a_ragdollInstant);
 
 	private:
+		// Immutable static Skyrim collision patch (NmWorld) shared across nearby active NPCs.
+		// Thread-safe to read concurrently (Delirium's Collision is Sync); destroyed via custom deleter on last ref.
+		struct WorldPatch
+		{
+			RE::FormID                            cellId{};
+			RE::NiPoint3                          origin;     // game units: physics frame origin
+			RE::NiPoint3                          colCenter;  // game units: center of gathered static box
+			float                                 radius{}, height{};
+			std::size_t                           maxTris{};
+			std::shared_ptr<NmWorld>              world;
+			std::size_t                           tris{};
+			bool                                  hasGround{};
+			bool fallbackFloor{};
+			std::chrono::steady_clock::time_point builtAt;
+		};
+
 		struct Active
 		{
+			mutable std::recursive_mutex       mtx;  // Tier 2 per-actor lock: parallel stepping across NPCs
+			RE::FormID                         formId{};
+			std::atomic<bool>                  released{ false };
 			RE::ActorHandle                    actor;
 			NmAgent*                           agent{};
-			NmWorld*                           world{};
+			std::shared_ptr<WorldPatch>        worldPatch;  // keeps world alive (shared across nearby NPCs)
+			NmWorld*                           world{};     // non-owning alias to worldPatch->world.get()
 			RE::NiPoint3                       origin;  // game units; physics works in metres from here
 			RE::NiPoint3                       colCenter;  // game units: where the collision patch was gathered around
-			bool                               flatFloor{ false };  // the first world had no ground: a flat floor at her feet
 			// the 3D she was taken on, held: a script can swap it under us (outfit, disable / enable, Helgen's scenes) and
 			// free the bones below; held, they stay alive until we let go, and a new 3D lets her go (Same3D)
 			RE::NiPointer<RE::NiAVObject>      root;
@@ -157,6 +194,7 @@ namespace delirium
 			RE::NiAVObject*                    com{};  // NPC COM: carries both the pelvis and the spine branches
 			bool                               looseBones{};  // a creature turned on in [Creatures]: bones also matched without their tag (SameBone)
 			bool                               fitted{};      // her body was rebuilt on her own bones (body/fit.cpp), not the rig's person
+			bool                               hunched{};     // a falmer: keeps her crouched legs in SetZeroPose (StandingLegs skipped)
 			// each part's joint in its own frame and in its parent's, at her size (a person: the rig's times her scale)
 			std::array<V3, 21>                 anchor{}, inParent{};
 			std::array<float, 21>              partMass{};    // each part's mass at her size, kg
@@ -180,33 +218,122 @@ namespace delirium
 			int                                calls{}, poses{};  // animation updates / pose copies since the last log line
 			// every node of her 3D as we drew it last frame: put back as previousWorld after WriteBones (see KeepPrevious)
 			std::unordered_map<RE::NiAVObject*, RE::NiTransform> drawnWorld;
+			std::unordered_map<RE::NiAVObject*, RE::NiTransform> drawnScratch;  // reused across frames (no per-frame bucket churn)
+			std::vector<RE::NiAVObject*>                         nodeStack;     // reused traversal stack for KeepPrevious
+			std::vector<RE::NiAVObject*>                         refreshOrder;  // cached bone chain order for RefreshBones
 			ShownPose                          shown;  // her bones as her meshes read them (body/show.cpp)
 			float                              dtSum{};
 			float                              scale{ 1.0f };  // the NPC's skeleton scale
 			bool                               logged{};
-			// Skyrim's side: upright we move the actor under the pelvis; fallen, Skyrim's own ragdoll state carries it
-			bool                               knockQueued{}, wasBalancing{};
-			// she is down in Skyrim's ragdoll state and its bodies are her body: they lead, Delirium follows with torques
-			// after F7's lead-in. Not the same as sky.linked (we know how the bodies sit on Delirium's parts).
-			bool                               ragdolled{};
-			bool                               takeover{};  // started from Skyrim's own ragdoll (not F7)
+			// lifecycle phase (mutually exclusive): body ownership and how Delirium & Skyrim's ragdoll interact
+			enum class Phase : std::uint8_t
+			{
+				Upright,      // standing on her feet: Delirium leads, Skyrim is not ragdolled
+				Airborne,     // thrown or dropped off a ledge: Delirium leads in the air until landed
+				PinnedDeath,  // dead on her feet (or kneeling/crawling): Delirium leads, Skyrim's death ragdoll pinned to our pose
+				Knocking,     // knocked down, died, or taken over: waiting for Skyrim's ragdoll to calibrate
+				LeadIn,       // Skyrim's ragdoll calibrated from our fall: 0.15 s lead-in before torque mode
+				Ragdoll,      // Skyrim's ragdoll owns the body; Delirium follows in torque mode
+			};
+			static constexpr const char* PhaseName(Phase a_p)
+			{
+				constexpr const char* kNames[]{ "Upright", "Airborne", "PinnedDeath", "Knocking", "LeadIn", "Ragdoll" };
+				return kNames[static_cast<std::size_t>(a_p)];
+			}
+			Phase                              phase{ Phase::Upright };
+			bool                               calibrated{};  // Skyrim's ragdoll bodies calibrated (sky.linked set via Calibrate)
+			bool                               wasBalancing{};
+			bool                               takeover{};    // started from Skyrim's own ragdoll (skips LeadIn, runs InheritVelocity)
 			// upright: her AI held (no arrows, casts or swings, body/hold.cpp); Skyrim's own stagger when we took her and its time left
-			bool                               holding{}, skyStagger{};
+			bool                               holding{}, skyStagger{}, staggerProbe{};
 			float                              skyStaggerLeft{};
 			RE::Actor*                         heldActor{};  // as registered for the handler gates (compared, never read)
 			bool                               death{};     // a corpse: dies in Delirium, then fades over to Skyrim's ragdoll
-			bool                               writhe{}, writhing{}, relaxed{};  // the dying plan: writhe first or not, gone limp
-			bool                               heldDeath{};  // dying on her feet: her death is held back (OnKill)
-			bool                               pinned{};    // dead on her feet: Skyrim's ragdoll follows Delirium's pose exactly until she is down
-			float                              pinUntil{};  // age: pinned at most until then ([Deaths] fDyingTime)
+			bool                               heldDeath{};  // dying on her feet: her killing blow's reaction plays as dying
+			bool                               airDeath{};   // died mid-air: falling death plays until she lands, then ground dying phases
+			std::uint32_t                      severed{};    // bit i = NM part i severed/decapitated (DF / NGD / vanilla)
+			[[nodiscard]] bool                 IsPinned() const { return phase == Phase::PinnedDeath; }
+			// down in Skyrim's ragdoll (knocked or unpinned dying); false while standing, airborne or pinned dying
+			[[nodiscard]] bool                 IsDown() const { return phase == Phase::Knocking || phase == Phase::LeadIn || phase == Phase::Ragdoll; }
+			[[nodiscard]] bool                 IsUpright() const { return !IsDown(); }
+			[[nodiscard]] bool                 IsTorqueMode() const { return phase == Phase::Ragdoll; }
+			[[nodiscard]] bool                 IsRagdolled() const { return phase == Phase::LeadIn || phase == Phase::Ragdoll || (phase == Phase::PinnedDeath && calibrated); }
+			[[nodiscard]] bool                 HasKnock() const { return IsDown() || (phase == Phase::PinnedDeath && death); }
+			[[nodiscard]] bool                 InAir() const { return flying > 0 && (phase == Phase::Airborne || (takeover && IsDown())); }
+			void                               EnterTakeover(bool a_death)
+			{
+				phase = Phase::Knocking;
+				takeover = true;
+				death = a_death;
+			}
+			void                               EnterAirborne(bool a_ledge = false)
+			{
+				if (phase == Phase::Upright) {
+					phase = Phase::Airborne;
+				}
+				flying = 1;
+				ledgeFall = a_ledge;
+				flyAt = age;
+				braced = false;
+				braceCheckAt = age + 0.1f;
+			}
+			void                               EnterPinnedDeath(RE::FormID a_id)
+			{
+				phase = Phase::PinnedDeath;
+				pinAt = age;
+				pinStill = 0.0f;
+				pinId = a_id;
+			}
+			void                               EnterKnocking()
+			{
+				phase = Phase::Knocking;
+				flying = 0;
+				ledgeFall = false;
+			}
+			void                               LandFromAir()
+			{
+				flying = 0;
+				ledgeFall = false;
+				if (phase == Phase::Airborne) {
+					phase = calibrated ? ((takeover || age - ragdollAge >= 0.15f) ? Phase::Ragdoll : Phase::LeadIn) : Phase::Knocking;
+				}
+			}
+			void                               OnCalibrated()
+			{
+				calibrated = true;
+				ragdollAge = age;
+				if (phase == Phase::Knocking) {
+					phase = takeover ? Phase::Ragdoll : Phase::LeadIn;
+				}
+			}
+			void                               AdvanceLeadIn()
+			{
+				if (phase == Phase::LeadIn && age - ragdollAge >= 0.15f) {
+					phase = Phase::Ragdoll;
+				}
+			}
+			void                               ExitPinnedDeath()
+			{
+				if (phase != Phase::PinnedDeath) {
+					return;
+				}
+				if (!death) {
+					phase = Phase::Upright;
+				} else if (!calibrated) {
+					phase = Phase::Knocking;
+				} else {
+					phase = (takeover || age - ragdollAge >= 0.15f) ? Phase::Ragdoll : Phase::LeadIn;
+				}
+			}
+			float                              pinAt{};     // age: pinned since
+			float                              pinStill{};  // s upright and barely moving while pinned (StepPinned)
 			RE::FormID                         pinId{};     // as registered for DeadOnFeet
 			float                              collapseAt{ -1.0f };  // age: dying on her feet, she stops fighting it and goes down
-			float                              relaxAt{};   // age: when the next dying step (writhe end / limp) comes
-			float                              dyingAt{ -1.0f };  // age: when she died (the shot plays before any writhe)
+			FeetDeath                          feet;        // dying on her feet: how (reactions/deathstyle.h)
 			int                                lastType{ -1 }, lastElement{ -1 };  // her last blow's type and element ([Reactions] die rows)
-			float                              dieAmp{ -1.0f }, diePeriod{ -1.0f };  // her death writhe's size and s per cycle (-1: random)
 			float                              speedCap{ -1.0f }; // m/s: the next drive caps every Skyrim body at this (her death's spikes), once
 			float                              ragdollAge{};  // age when Skyrim's ragdoll took her (ragdolled)
+			float                              linkedAge{ -10.0f };  // age when upright LinkBodies linked her Havok bodies
 			int                                others{};      // other NPCs' bodies in her physics as capsules right now (Others)
 			bool                               following{};   // torque drive: Delirium in FOLLOW mode on Skyrim's ragdoll
 			bool                               haveDrv{};
@@ -230,6 +357,10 @@ namespace delirium
 			float                              maxSpeed{};    // fastest body steering since the last log line (m/s)
 			float                              blend{ 1.0f };  // 1 = Delirium's pose, 0 = Skyrim's animation
 			bool                               blendingOut{};
+			DeadBlend                          deadBlend;  // velocity-continuous Dead Blending for standing recovery
+			bool                               preRecovering{};  // activePose upper-body physical recovery into Skyrim stance
+			float                              preRecover{};     // seconds spent in activePose pre-recovery
+			V3                                 pelvisFwdLocal{ 0.0f, 1.0f, 0.0f };  // standing forward in Delirium's pelvis frame (yaw sync)
 			// Ragdolled, Delirium writes the skeleton until Skyrim's get-up (no blend over to Skyrim's own ragdoll pose:
 			// that pose sits 0.1-0.2 m off ours and showed as a snap at landing)
 			int                                copies{};  // Skyrim's pose copies since the last animation update
@@ -252,18 +383,17 @@ namespace delirium
 			bool                               haveShot{};
 			float                              burnUntil{ -1.0f }, shockUntil{ -1.0f };  // age the fire / shock stops (-1: none)
 			float                              chillUntil{ -1.0f };                        // a frost channel: freezing until then
-			float                              reelUntil{ -1.0f };  // a hard hit: staggering back on loose legs until then, then she catches herself
 			int                                flying{};            // thrown: 1 in the air, 2 coming down (Fly)
 			float                              offBalance{};        // s her balance has been off (a behaviour restarting it is off for a moment: not a fall)
 			int                                flyMode{};           // 0 windmill + pedal, 1 rolled up, 2 highFall, 3 curled up kicking
 			bool                               ledgeFall{};         // flying off a ledge on her own (reactions/falls.cpp): landed by the ground under her
 			bool                               braced{};            // thrown at something: arms out at it
 			float                              braceCheckAt{};      // age of the next look ahead
-			float                              writheFor{};         // s she writhes once she is down (0: she doesn't)
-			float                              writheAt{ -1.0f };   // age the writhe starts (she has caught the fall first)
-			float                              writheUntil{ -1.0f };
-			float                              writheOomph{};       // how hard it was: a bigger writhe
-			int                                writheElement{ -1 }; // what took her down: burning rolls, shock convulses, frost curls up shivering
+			GroundScript                       ground;  // what she does on the ground, alive or dying (reactions/ground.h)
+			EnvState                           env;     // environment-aware reactions: walls, ledges, stairs, water (reactions/env.h)
+			RE::ActorHandle                    by;      // who hurt her last (her killer, once dead): she looks at them on the ground
+			int                                hurtPart{ -1 };  // her last wound, where her hand goes on the ground: Delirium part (-1: none)
+			V3                                 hurtAt{};        // and where on it, in its frame (m)
 			struct Kick
 			{
 				int  part{ -1 };  // Delirium part it landed on: its Skyrim body at the drive (-1: all of them)
@@ -279,11 +409,21 @@ namespace delirium
 			float                              lastPushAt{ -10.0f }, lastPush{};
 		};
 
-		bool Activate(RE::Actor* a_actor, bool a_takeover = false, bool a_death = false);
+		std::shared_ptr<Active>              FindActive(RE::Actor* a_actor) const;
+		std::vector<std::shared_ptr<Active>> SnapshotActive() const;
+		bool                                 IsSkipped(RE::FormID a_id) const;
+		void                                 MarkSkipped(RE::FormID a_id);
+		void                                 UnmarkSkipped(RE::FormID a_id);
+		// Creates and registers an Active; returns it with a_actorLock holding act->mtx (caller holds lock_)
+		std::shared_ptr<Active> Activate(RE::Actor* a_actor, std::unique_lock<std::recursive_mutex>& a_actorLock, bool a_takeover = false, bool a_death = false,
+			bool a_canEvict = true);
+		[[nodiscard]] bool AtActiveCap() const;
+		bool               EvictOne(RE::Actor* a_for);  // caller holds lock_: releases lowest-priority active NPC to make room
 		void TryTakeOver(RE::Actor* a_actor, bool a_dead);  // in Skyrim's ragdoll (or death ragdoll): Delirium takes the body over (or skips it)
 		void ForgetSkip(RE::Actor* a_actor);   // out of Skyrim's ragdoll: may be taken over next time
 		void InheritVelocity(Active& a);
-		void Release(std::size_t a_i, const char* a_why);
+		void ReleaseActive(Active& a, const char* a_why);  // caller holds a.mtx
+		void AfterPoseImpl(Active& a, RE::Actor* a_actor, bool a_postPhysics);  // caller holds a.mtx
 		void Push(Active& a_act, RE::Actor* a_actor);
 		// a push at a_at (metres, the agent's frame) along a_dir; with another push in the last 0.3 s only what this
 		// one adds over it. Returns the N s applied
@@ -322,6 +462,8 @@ namespace delirium
 			int          type{ 0 };      // BlowType: its row in the reaction table
 			bool         inherited{};    // fly: she already moves (Skyrim's own knock, taken over): no velocity or tumble of ours
 			int          word{};         // a shout's words, 1-3 (its rows: stand.shout.word1-3); 0: not a shout
+			bool         fromBehind{};   // hit landed from behind her facing (backstab / flank-behind)
+			bool         sneak{};        // sneak attack (HitData::Flag::kSneakAttack)
 		};
 		// the reaction table ([Reactions]): a blow's phase, type and strength pick one rule, a base behaviour and its layers
 		enum BlowType : int { kBlowOther, kBlowMelee, kBlowArrow, kBlowSpell, kBlowBlast, kBlowStagger, kBlowKnock, kBlowShout, kBlowBump };
@@ -349,9 +491,10 @@ namespace delirium
 		std::string                     startText_;  // SkyrimDelirium.ini as the game started with it (RevertSession)
 		std::string                     saveError_;
 		void                            AutoSave();  // every change is kept: SkyrimDelirium.ini written when it differs
-		const Rule& PickRule(const char* a_phase, const Blow& a_blow, bool a_lethal, std::string& a_key) const;
-		Rule        ElementRule(int a_element) const;  // the element's layers ([Reactions] fire / shock / frost)
-		const Rule* FindRule(std::initializer_list<std::string> a_keys, std::string& a_key) const;  // the first of these rows there is
+		Rule                PickRule(const char* a_phase, const Blow& a_blow, bool a_lethal, std::string& a_key) const;
+		Rule                ElementRule(int a_element) const;  // the element's layers ([Reactions] fire / shock / frost)
+		std::optional<Rule> FindRule(std::initializer_list<std::string> a_keys, std::string& a_key) const;  // the first of these rows there is
+		std::optional<Rule> FindRule(std::span<const std::string> a_keys, std::string& a_key) const;
 		static const char* ElementName(int a_element);  // arrow, frost, fire, shock, magic; "" for none
 		// one of the row's choices (its names among a_names), by their weights (name:weight, 1 if none given); -1 if none
 		static int Choose(const Rule& a_rule, std::initializer_list<std::string_view> a_names);
@@ -359,23 +502,32 @@ namespace delirium
 		void ReactOn(Active& a, RE::Actor* a_actor, const Blow& a_blow);  // under lock_
 		void DownHit(Active& a, RE::Actor* a_actor, const Blow& a_blow);  // a blow on her while she is down (or a corpse); under lock_
 		void StartDying(Active& a, const V3& a_moving, bool a_held = false);  // the killing blow as a shot, then writhe/limp; under lock_
-		struct Held
-		{
-			RE::ActorHandle                       actor, attacker;
-			float                                 damage{};
-			bool                                  send{}, instant{};
-			std::chrono::steady_clock::time_point at{};
-			const char*                           why{ "" };
-		};
-		void DyingOnFeet(RE::Actor* a_actor);              // main thread, after her held killing blow: Delirium has her, wounded
-		bool DieOnFeet(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent);  // [Deaths] bDieAtOnce: killed now, stumbles pinned
+		// reactions/ground.cpp, under lock_: her phases on the ground (alive: from what took her down; dying: the die row's)
+		std::vector<GroundPhase> DownPhases(Active& a);
+		std::string PlanDying(Active& a, const Rule& a_rule, float a_downFrom, float a_limpAt);  // the plan before limp, for the log
+		void StepGround(Active& a, RE::Actor* a_actor, bool a_fallen);  // every update: the next phase when it is due
+		void StartPhase(Active& a, RE::Actor* a_actor, const GroundPhase& a_phase);
+		void Clutch(Active& a, const GroundPhase& a_phase);  // injuredOnGround: a hand on the wound, looking at who did it
+		// reactions/wounds.cpp, under lock_: wounds that stay (reactions/wounds.h)
+		void NoteHurt(Active& a, int a_part, const float* a_at);  // where her hand goes on the ground
+		void Wound(Active& a, RE::Actor* a_actor, int a_part, const float* a_at, float a_amount, std::string& a_how);
+		void ApplyWounds(Active& a, RE::Actor* a_actor);  // hers, if any, on her body again (after a task)
+		void ApplyWounds(Active& a, const Wounds& a_wounds);
+		bool DieOnFeet(RE::Actor* a_actor, RE::Actor* a_attacker, float a_damage, bool a_sendEvent);  // killed now, stumbles pinned
 		void StumbleShot(RE::Actor* a_actor, RE::Actor* a_killer);  // main thread, after the kill: no reaction of her own came, a shot
 		void StartShot(Active& a, RE::Actor* a_actor, RE::Actor* a_killer);  // the killing blow as a wounded shot (no reaction of its own); under lock_
 		void Unpin(Active& a, const char* a_why);  // dead on her feet no more: Delirium follows Skyrim's ragdoll again; under lock_
-		bool Dying(const RE::Actor* a_actor) const;  // her death held back, or dead on her feet: the killing blow plays as dying; under lock_
-		void CheckHeld(RE::Actor* a_actor);                // every animation update: her time up (or down): she dies
-		void KillHeld(const char* a_why);                  // main thread: every held death now
-		void KillNow(const Held& a_held, const char* a_why);  // main thread: Skyrim's kill, with the killer and blow it had
+		void StepPinned(Active& a, bool a_down, float a_dt);  // every update while pinned: down (or stuck standing): unpinned, dies as she lies; under lock_
+		std::uint32_t ScanSevered(const Active& a, RE::Actor* a_actor) const;  // bitmask of severed/decapitated NM parts (0..20)
+		void HandleDismemberment(Active& a, RE::Actor* a_actor);  // unpin/go limp on fatal sever, relax severed arms; under actor mtx
+		// reactions/deathstyle.cpp, under lock_: how she dies on her feet (reactions/deathstyle.h)
+		void        PickDeathStyle(Active& a, int a_part, bool a_fromBehind = false);  // at the killing blow, once: from the death rows, by where it landed
+		std::optional<Rule> StyleRow(const Active& a, std::string& a_key) const;  // stand.lethal.<style>, if there is one: the blow's row
+		void        StartDeathStyle(Active& a, RE::Actor* a_actor, const V3& a_dir);  // after the blow's reaction, once
+		StyleStep   StepDeathStyle(Active& a, bool a_down);  // every update while pinned
+		// reactions/env.cpp, under lock_: walls, low railings, ledges, stairs/slopes and water
+		void        StepEnv(Active& a, RE::Actor* a_actor, float a_dt);
+		void        StopEnv(Active& a, bool a_keepWater = true);
 		void Fly(Active& a, RE::Actor* a_actor, const Blow& b);  // thrown: arms windmill / legs pedal or tucked in a roll, then a catch
 		bool Eligible(RE::Actor* a_target, const char* a_what, bool a_quiet) const;  // a person Delirium can take
 		bool Creature(RE::Actor* a_actor) const;  // a draugr, skeleton or falmer whose kind [Creatures] turns on
@@ -392,9 +544,10 @@ namespace delirium
 		void WatchFall(RE::Actor* a_actor);         // reactions/falls.cpp: every NPC not in Delirium, each frame
 		bool LedgeLanded(const Active& a) const;    // her own drop is over
 		int  NearestPart(const Active& a, const float* a_at) const;  // the part closest to a point (Delirium's frame)
+		// local floor height (m, Delirium's frame) under a_at via world raycast, falling back to the lowest foot
+		float GroundZ(const Active& a, const float* a_at) const;
 		float BodyVelocities(const Active& a, std::array<V3, 21>& v, std::array<V3, 21>& w, std::array<bool, 21>& have) const;
 		void  SyncFromSkyrim(Active& a);
-		bool  TorqueMode(const Active& a) const;
 		float LeadShare(const Active& a) const;  // F7's lead-in: 1 at its start, 0 at its end (and after)
 		void  MapParts(Active& a);
 		void  ApplyTorques(Active& a, float a_dt);
@@ -404,11 +557,15 @@ namespace delirium
 		// upright entry: each part's speed from her animation (now against last frame), so she goes in moving as she moved
 		void PartSpeeds(const Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot, std::array<V3, 21>& v, std::array<V3, 21>& w) const;
 		void  SetZeroPose(Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot);
+		void  SetIncomingPose(Active& a, const std::array<V3, 21>& pos, const std::array<Q, 21>& rot);
 		void WriteBones(Active& a_act);
 		// body/show.cpp: her meshes read the finished pose (Active::shown), not the bones while they are written
 		void Show(Active& a, RE::NiAVObject* a_root);
+		void ShiftShown(Active& a, const RE::NiTransform& a_topWorld, bool a_useCom);
 		void Unshow(Active& a);
-		bool SmoothRoot(Active& a, RE::Actor* a_actor);  // ragdolled: the top node turns no faster than cloth physics allows (true: moved)
+		bool SmoothRoot(Active& a, RE::Actor* a_actor, bool a_writeWorld = true, RE::NiTransform* a_outTop = nullptr);  // ragdolled: the top node turns no faster than cloth physics allows (true: moved)
+		std::shared_ptr<WorldPatch> AcquireWorldPatch(RE::TESObjectCELL* a_cell, const RE::NiPoint3& a_center, const RE::NiPoint3* a_fixedOrigin, bool a_quiet, bool a_keepFloor = false);
+		void ClearWorldCache();
 		void AddWorld(Active& a, RE::Actor* a_actor, const RE::NiPoint3& a_center, bool a_quiet);  // Skyrim's collision around a_center
 		void LinkBodies(Active& a, RE::Actor* a_actor);  // which of Skyrim's ragdoll bodies sits on which Delirium part (sky.linked)
 		void Calibrate(Active& a, RE::Actor* a_actor);   // she went down: the links again, and Skyrim's joints eased for our torques
@@ -420,12 +577,21 @@ namespace delirium
 
 		bool DeliriumBone(const Active& a, const BodyLink& l, V3& a_pos, Q& a_rot) const;  // havok world
 		void BodyTarget(const Active& a, const BodyLink& l, V3& a_pos, Q& a_rot) const;
-		void FollowActor(Active& a, RE::Actor* a_actor);
+		void FollowActor(Active& a, RE::Actor* a_actor, float a_dt);
+		void TrackDeadBlend(Active& a);
+		void StartDeadBlend(Active& a, float a_duration, float a_halfLife);
+		void ApplyDeadBlend(Active& a);
 		void HoldCombat(Active& a, RE::Actor* a_actor, float a_dt);  // body/hold.cpp: every upright frame
 		void FreeCombat(Active& a);                                  // going down, or let go
 
-		std::recursive_mutex                  lock_;  // recursive: Skyrim may call a hooked function from inside one of ours
-		std::vector<std::unique_ptr<Active>>  active_;
+		// Lock hierarchy (strictly Tier 1 -> Tier 2 -> Tier 3, never backwards):
+		//   Tier 1: lock_ (activation, hits/react, settings mutations, commands, ReleaseAll/Shutdown)
+		//   Tier 2: Active::mtx (per-actor simulation & posing; runs in parallel across NPCs)
+		//   Tier 3 (leaf locks): activeMapLock_, rulesLock_, worldCacheLock_, easedLock_, skipLock_, woundsLock_, dumpLock_
+		std::recursive_mutex                                   lock_;
+		mutable std::shared_mutex                              activeMapLock_;
+		std::unordered_map<RE::FormID, std::shared_ptr<Active>> activeById_;
+		mutable std::mutex                                     skipLock_;
 		std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> releasedAt_;  // let go in Skyrim's ragdoll: when (the get-up log)
 		static constexpr float                kAfterHiggs = 0.6f;          // s after a HIGGS hand lets go before Delirium takes her
 		bool                                  vrAfterAnimation_{ true };  // [VRDebug] iCoreAfterAnimation
@@ -435,15 +601,19 @@ namespace delirium
 		bool                                  vrMeetWorld_{ true };       // [VRDebug] iCoreMeetWorld (standing ragdolls in/out of the world)
 		bool                                  vrTakeOver_{ true };        // [VRDebug] iCoreTakeOver (Skyrim's ragdolls)
 		bool                                  vrFall_{ true };            // [VRDebug] iCoreFall (high falls)
-		std::vector<RE::ActorHandle>          skip_;  // in Skyrim's ragdoll but not ours (getting up, paralysed, ...)
+		std::unordered_set<RE::FormID>                         skip_;  // in Skyrim's ragdoll but not ours (getting up, paralysed, ...)
+		std::mutex                                             worldCacheLock_;
+		std::vector<std::shared_ptr<WorldPatch>>               worldCache_;  // LRU cache of shared immutable NmWorlds
 		std::array<RigPart, 21>               rig_;
 		float                                 rigYaw_{};
 		NmBuild*                              build_{};
+		NmHelper*                             helper_{};
 		bool                                  ready_{};
 
 		// settings
-		std::string   fredPath_, buildPath_, rigPath_;
+		std::string   fredPath_, buildPath_, rigPath_, helperPath_;
 		bool          usingGta_{ false };
+		bool          helperOn_{ true };  // [Test] bBalanceHelper: trained balance helper network (when loaded)
 		std::uint32_t pushKey_{ 0x41 }, releaseKey_{ 0x3C };  // F7, F2
 		float         push_{ 80.0f };
 		bool          autoRelease_{ true };
@@ -451,6 +621,8 @@ namespace delirium
 		bool          standingLegs_{ true };  // [Test] bStandingLegs: the legs hold the body's own stance, not the animation's
 		float         carrySpeed_{ 0.0f };    // [Test] fCarrySpeed: share of her travel speed she keeps going into Delirium on the ground
 		bool          recordPoses_{ false };  // [Test] bRecordPoses: the held pose each frame while standing, for fit-test sweep STANCE_TRACK=
+		bool          trace_{ false };        // [Test] bTrace: verbose per-frame / raw-hook trace logs and dev pose/ragdoll/csv dumps
+		static inline std::atomic<bool> g_trace_{ false };
 		int           tracks_{ 0 };
 		bool          collision_{ true };
 		bool          takeOver_{ true };  // [Ragdoll] bTakeOver
@@ -469,17 +641,29 @@ namespace delirium
 		float         deathPush_{ 1.5f };     // [Deaths] fDeathPush: m/s away from the killer, in place of Skyrim's death motion
 		float         deathMaxSpeed_{ 6.0f }; // [Deaths] fDeathMaxSpeed: m/s cap on any body as she dies
 		float         dyingReact_{ 1.2f };    // [Deaths] fShotTime: s the dying shot plays before a writhe
+		float         agonyChance_{ 0.5f };   // [Deaths] fAgonyChance: on the ground, a hand on the wound first
+		float         agonyMin_{ 1.5f }, agonyMax_{ 3.5f };  // [Deaths] fAgonyMin/Max: s of it
+		float         throesChance_{ 0.6f };  // [Deaths] fThroesChance: her legs kick and twitch as they give out
+		float         slumpChance_{ 0.7f };   // [Deaths] fSlumpChance: she lets go part by part (body, arms, head) before limp
+		bool          woundsOn_{ true };      // [Wounds] bWounds
+		float         legWound_{ 0.45f };     // [Wounds] fLegWound: a leg hit weakens that leg's muscles by this share
+		float         armWound_{ 0.45f };     // [Wounds] fArmWound: an arm hit weakens that arm's muscles by this share
+		float         gutWound_{ 0.3f };      // [Wounds] fGutWound: a gut hit, the spine's
+		float         maxWound_{ 0.9f };      // [Wounds] fMaxWound: the most a wound weakens
+		float         healTime_{ 120.0f };    // [Wounds] fHealTime: s a wound takes to heal
+		bool          environment_{ true };   // [Environment] bReact: walls, low railings, ledges, stairs/slopes and water
+		mutable std::mutex                     woundsLock_;
+		std::unordered_map<RE::FormID, Wounds> wounds_;  // under woundsLock_
 		float         collapseMin_{ 0.8f }, collapseMax_{ 1.6f };  // [Deaths] fCollapseAfterMin/Max: s she fights to stay up, dying
-		float         dyingTime_{ 3.0f };
-		bool          dieAtOnce_{ true };  // [Deaths] bDieAtOnce: the killing blow kills; she stumbles as a ragdoll pinned to Delirium
-		std::unordered_map<std::string, Rule> rules_;  // [Reactions], over the built-in table
+		mutable std::shared_mutex             rulesLock_;
+		std::unordered_map<std::string, Rule> rules_;  // [Reactions], over the built-in table (under rulesLock_)
 		float         heavyOomph_{ 0.5f };  // [Reactions] fHeavyOomph: from this oomph a blow is heavy
-		std::unordered_map<RE::FormID, Held> held_;      // deaths held back (under lock_)
-		std::unordered_set<std::string>      ragdollDumps_;  // limit sets already written by DumpRagdoll
-		std::unordered_set<RE::FormID>       heldDied_;  // killed after a hold: her death ragdoll gets no new shot or push
+		std::mutex                            dumpLock_;
+		std::unordered_set<std::string>       ragdollDumps_;  // limit sets already written by DumpRagdoll (under dumpLock_)
 		bool          aboutJoint_{ true };   // [Ragdoll] bTurnAboutJoint: a muscle turns the limb about its joint (the spin and the swing that goes with it)
 		bool          draugr_{ true }, skeletons_{ false }, falmer_{ false };  // [Creatures] bDraugr / bSkeletons / bFalmer: these creatures too (a person's bones)
 		// Skyrim's joints' own friction, by joint data (it may be shared between ragdolls): the original and how many hold it
+		std::mutex                                                        easedLock_;
 		std::unordered_map<RE::hkpConstraintData*, std::pair<float, int>> eased_;
 		void EaseJoints(Active& a);
 		void RestoreJoints(Active& a);
@@ -503,8 +687,9 @@ namespace delirium
 		float         bumpPush_{ 50.0f };      // [Bump] fPush: N s, along the bumper's run
 		float         bumpRepeat_{ 1.0f };     // [Bump] fRepeatAfter: s of no contact before a bump pushes again
 		bool          bodies_{ true };         // [Bodies] bCollide: standing NPCs' bodies are in Skyrim's world, a body that hits one is a blow
+		bool          ragdollCollide_{ false }; // [Bodies] bRagdollCollide: DeadBip <-> DeadBip collision (off by default to avoid Havok island pileups)
 		float         bodySpeed_{ 2.5f };      // [Bodies] fSpeed: m/s a ragdolled body comes at her from which it is a blow
-		float         stumbleSpeed_{ 0.8f };   // [Bodies] fStumbleSpeed: the same for a body Delirium has on its feet
+		float         stumbleSpeed_{ 1.2f };   // [Bodies] fStumbleSpeed: the same for a body Delirium has on its feet
 		float         bodyPush_{ 12.0f };      // [Bodies] fPush: N s per m/s it comes at her
 		float         bodyMaxPush_{ 160.0f };  // [Bodies] fMaxPush: N s at most
 		float         bodyRepeat_{ 1.5f };     // [Bodies] fRepeatAfter: s before the same NPC is struck again
@@ -513,11 +698,12 @@ namespace delirium
 		std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> busyAt_;  // a Delirium body was last near her (her bodies stay in the world a while after)
 		bool Busy(const RE::NiPoint3& a_at, float a_within);  // someone Delirium has (on their feet or down) is that near, game units
 		std::atomic<bool> leaving_{ false };   // world::Leave is on its way (bCollide switched off)
-		bool Upright(RE::Actor* a_actor);      // Delirium has her on her feet
+		bool Upright(RE::Actor* a_actor, bool* a_settled = nullptr);  // Delirium has her on her feet
 		// the other NPCs' bodies near her, as Skyrim's world has them, into her Delirium physics (nm_agent_set_others):
 		// on her feet she is stopped by them there. None while she is down (Havok has her) or with [Bodies] off.
-		void Others(RE::Actor* a_actor, bool a_upright);
-		void Strikes(RE::Actor* a_body, bool a_down);  // whom of the standing NPCs her moving body strikes this frame
+		void Others(const std::shared_ptr<Active>& a_act, RE::Actor* a_actor, bool a_upright);
+		void Touched();                        // any thread: what Havok reported touching the standing NPCs' bodies; a ragdolled body's is a blow
+		bool StruckNow(RE::FormID a_target);   // a body strikes her now: false while her last such blow is too fresh ([Bodies] fRepeat)
 		std::mutex    bumpLock_;               // bumpAt_: bumps come on any thread
 		std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> bumpAt_;  // her last bump (any, pushed or not)
 		bool          melee_{ true };           // [Melee] bReact: blows push her while Delirium has her
@@ -533,6 +719,7 @@ namespace delirium
 		float         tumble_{ 10.0f };         // [Explosions] fTumble: N s at the head per m/s thrown: she tumbles
 		float         writheTime_{ 1.0f }, writheAdd_{ 1.2f };  // [Down] fWritheTime + fWritheAdd x oomph: s she writhes on the ground
 		float         foetalChance_{ 0.3f };    // [Down] fFoetalChance: she curls up instead
+		float         clutchChance_{ 0.6f };    // [Down] fClutchChance: hurt, she clutches her wound instead
 		float         meleeOomphFrom_{ 1.3f }, meleeOomphTo_{ 4.0f };  // [Melee] fOomphFrom / fOomphTo: x a plain blow's push for oomph 0 / 1
 		float         headWhip_{ 0.2f };        // [Melee] fHeadWhip: share of the push at the head too
 		float         hitMaxPush_{ 150.0f };    // [Hits] fMaxPush: a projectile's push at most (past it, the behaviours carry it)
@@ -556,5 +743,6 @@ namespace delirium
 		float         wounded_{ 0.2f };     // [Arrows] fWoundedBelow: under this share of health a hit takes her down
 		float         colRadius_{ 600.0f }, colHeight_{ 300.0f };  // game units around the NPC
 		std::size_t   colMaxTris_{ 40000 };
+		int           maxActive_{ 6 };  // [Performance] iMaxActive: most NPCs simulated by Delirium simultaneously
 	};
 }

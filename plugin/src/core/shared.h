@@ -31,10 +31,18 @@ namespace delirium
 	constexpr std::array<int, 21> kParent{ -1, 0, 1, 2, 0, 4, 5, 0, 7, 8, 9, 10, 11, 10, 13, 14, 15, 10, 17, 18, 19 };
 	constexpr int                 kChest = 10;
 	constexpr int                 kHead = 12;
+	constexpr std::uint32_t       kFatalSeverMask = 0x1FFFU;  // pelvis, legs (1-6), spine (7-10), neck/head (11-12): cannot stand/writhe
+	constexpr std::uint32_t       kHeadSeverMask = (1u << 11) | (1u << 12);
+	constexpr std::uint32_t       kLeftArmMask = (1u << 13) | (1u << 14) | (1u << 15) | (1u << 16);
+	constexpr std::uint32_t       kRightArmMask = (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20);
 	constexpr float               kKnockStagger = 1.5f;  // a shout's stagger effect from which Skyrim knocks down (Fus Ro Dah)
 
-	inline std::mt19937                  g_rng{ std::random_device{}() };
-	inline float                         Rand(float a_lo, float a_hi) { return std::uniform_real_distribution<float>(a_lo, a_hi)(g_rng); }
+	inline std::mt19937& Rng()
+	{
+		thread_local std::mt19937 rng{ std::random_device{}() };
+		return rng;
+	}
+	inline float Rand(float a_lo, float a_hi) { return std::uniform_real_distribution<float>(a_lo, a_hi)(Rng()); }
 
 	// ---- Delirium's C API, loaded at runtime from SKSE/Plugins/SkyrimDelirium/delirium_physics.dll
 #define DL_FNS(X)                                                                                           \
@@ -45,7 +53,11 @@ namespace delirium
 	X(nm_build_scale) X(nm_build_destroy) X(nm_world_add_mesh) X(nm_world_raycast) X(nm_world_triangle_count) X(nm_agent_get_com) X(nm_agent_task_shot) X(nm_agent_task_balance) X(nm_agent_task_flinch) \
 	X(nm_agent_get_part_drives) X(nm_build_part_info) X(nm_agent_get_joint_accels) X(nm_agent_get_part_ext_torques) X(nm_agent_get_joint) \
 	X(nm_init_character_file) X(nm_build_from_character) X(nm_set_task_param) X(nm_build_remap) X(nm_build_part_frame) X(nm_build_part_joint) X(nm_build_turn_limit) \
-	X(nm_agent_set_others) X(nm_agent_get_capsules)
+	X(nm_agent_set_others) X(nm_agent_get_capsules) X(nm_agent_seed_tasks) \
+	X(nm_set_surface) X(nm_set_carry_pushes) X(nm_agent_set_strength) X(nm_agent_set_part_contacts) \
+	X(nm_world_set_mesh) X(nm_world_remove_mesh) X(nm_world_set_walls) \
+	X(nm_helper_load) X(nm_helper_destroy) X(nm_agent_set_helper) X(nm_agent_helper_hit) \
+	X(nm_agent_set_incoming_transforms) X(nm_agent_set_active_pose) X(nm_agent_pose_error)
 	struct Api
 	{
 #define DL_DECL(f) decltype(&::f) f = nullptr;
@@ -93,8 +105,10 @@ namespace delirium
 	// inertia when grabbed and writes it back when dropped: grabbed while Delirium weighed it, it wrote Delirium's back,
 	// and every grab-and-drop scaled it again until the limbs spun away
 	std::array<float, 4> OriginalMassInv(const RE::hkpRigidBody* a_body, RE::FormID a_owner);
-	void                 RestoreOriginalMass(RE::Actor* a_actor);  // her ragdoll bodies back to those  // the render frame's end, for PublishShown
+	void                 RestoreOriginalMass(RE::Actor* a_actor);  // restore Skyrim's original ragdoll inertia and inverse mass
 	void UnhookPresent();
+	void HookGetUp();    // Havok ragdoll -> get-up transition smoothing & T-pose intro skip (core/hooks.cpp)
+	void UnhookGetUp();
 	void PublishShown();  // body/show.cpp: every NPC's finished pose into what her skins read
 	void FrameSync();     // body/show.cpp: after the physics mods' frame sync, the same with what they wrote over her bones
 	inline std::atomic<bool> g_atPresent{ false };  // Present hooked: Show's pose waits for it (body/show.cpp)
@@ -160,7 +174,6 @@ namespace delirium
 		return true;
 	}
 	inline std::atomic<int> g_skip{ 0 };   // ragdolled NPCs left to Skyrim (skip_), same
-	inline std::atomic<int> g_held{ 0 };   // deaths held back (held_), same
 
 	constexpr std::array<const char*, 5> kHitNames{ "arrow", "frost spell", "fire spell", "shock spell", "spell" };
 

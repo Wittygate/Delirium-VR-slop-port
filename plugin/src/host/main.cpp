@@ -27,6 +27,7 @@ namespace
 		std::filesystem::path            pluginDir;
 		bool                             dataLoaded = false;
 		int                              generation = 0;
+		std::uint64_t                    publishedGeneration = 0;  // protected by lock
 		void*                            higgs = nullptr;   // Skyrim VR: HIGGS's / PLANCK's mod APIs (kPostPostLoad), else null
 		void*                            planck = nullptr;
 
@@ -34,12 +35,14 @@ namespace
 		{
 			const delirium::CoreApi* c;
 			bool                     locked;
+			std::uint64_t            serial;
 			Use() : locked(depth++ == 0)
 			{
 				if (locked) {
 					AcquireSRWLockShared(&lock);
 				}
 				c = api;
+				serial = publishedGeneration;
 			}
 			~Use()
 			{
@@ -92,6 +95,7 @@ namespace
 			AcquireSRWLockExclusive(&lock);
 			api = a;
 			mod = m;
+			++publishedGeneration;
 			ReleaseSRWLockExclusive(&lock);
 			logger::info("core {} loaded", generation);
 			return true;
@@ -281,42 +285,93 @@ namespace
 				func = SKSE::GetTrampoline().write_call<5>(site, fn);
 				logger::info("pose hook at +{:X}", site - base);
 			}
+			if (REL::Module::IsVR()) {
+				return;  // only the released VR pose sites are qualified
+			}
+			// other calls to the same bone copy (notably the distance-LOD animation graph path, AE +0xBB2B01):
+			// without hooking them, distant NPCs overwrite their bones with Skyrim's LOD pose on alternate frames
+			const auto  text = REL::Module::get().segment(REL::Segment::textx);
+			const auto* b = reinterpret_cast<const std::uint8_t*>(text.address());
+			int         extra = 0;
+			for (std::size_t i = 0; i + 5 <= text.size(); ++i) {
+				if (b[i] != 0xE8) {
+					continue;
+				}
+				const auto at = text.address() + i;
+				if (std::ranges::any_of(sites, [at](const auto& site) { return site.first == at; }) || at + 5 + *reinterpret_cast<const std::int32_t*>(b + i + 1) != copy) {
+					continue;
+				}
+				const auto prev = SKSE::GetTrampoline().write_call<5>(at, &thunk);
+				if (!func.address()) {
+					func = prev;
+				}
+				++extra;
+				logger::info("pose hook: also hooked call at +{:X}", at - base);
+			}
+			logger::info("pose hook: {} other call site(s)", extra);
 		}
 	};
 
-	// hkbRagdollDriver::driveToPose (call at AE id 63562 + 0x256): Skyrim drives its ragdoll's rigid bodies before the
-	// physics step. While Delirium owns a ragdolled NPC we steer those bodies onto Delirium's pose here, so Skyrim's
-	// own ragdoll (and with it the actor's position, crosshair, hits and get-up) follows our body. Precision hooks the
-	// same call; write_call chains through it.
+	// Skyrim's ragdoll driver update (AE id 63562) ends in one of two calls, both (driver, dt, context, output pose):
+	// - +0x256 hkbRagdollDriver::driveToPose, while the behaviour output has ragdoll controls on (AE 63776);
+	// - +0x1AE the passive update (AE 58292), which only reads the pose back from the bodies. A death turns the controls
+	//   off ~0.4 s in, so a corpse dying on her feet or writhing after unpin only ever goes through this one.
+	// While Delirium owns a ragdolled NPC we steer Skyrim's bodies onto Delirium's pose around either call, so Skyrim's
+	// own ragdoll (and with it the actor's position, crosshair, hits and get-up) follows our body. Missing the passive
+	// call left corpses unsteered while their meshes drew Delirium's pose: limbs stretched, then a snap at unpin.
+	// Precision hooks the driveToPose call; write_call chains through it.
 	struct DriveToPose
 	{
-		static void thunk(RE::hkbRagdollDriver* a_driver, float a_dt, const void* a_context, void* a_output)
+		using Fn = void(RE::hkbRagdollDriver*, float, const void*, void*);
+
+		static void Drive(Fn* a_func, RE::hkbRagdollDriver* a_driver, float a_dt, const void* a_context, void* a_output)
 		{
 			core::Use c;
 			if (c && c->busy() && a_driver && a_driver->character && a_driver->character->behaviorGraph) {
 				if (auto* graph = reinterpret_cast<RE::BShkbAnimationGraph*>(a_driver->character->behaviorGraph->userData); graph && graph->holder) {
 					auto* holder = graph->holder;
 					c->driveRagdoll(holder, a_driver, a_dt, false);
-					func(a_driver, a_dt, a_context, a_output);
+					a_func(a_driver, a_dt, a_context, a_output);
 					// Skyrim's driver may set its own velocities: ours go back on top
 					c->driveRagdoll(holder, a_driver, a_dt, true);
 					return;
 				}
 			}
-			func(a_driver, a_dt, a_context, a_output);
+			a_func(a_driver, a_dt, a_context, a_output);
 		}
-		static inline REL::Relocation<decltype(thunk)> func;
+
+		static void thunk(RE::hkbRagdollDriver* a_d, float a_dt, const void* a_c, void* a_o) { Drive(func.get(), a_d, a_dt, a_c, a_o); }
+		static void thunkPassive(RE::hkbRagdollDriver* a_d, float a_dt, const void* a_c, void* a_o) { Drive(passive.get(), a_d, a_dt, a_c, a_o); }
+		static inline REL::Relocation<Fn> func;
+		static inline REL::Relocation<Fn> passive;
 
 		static void Install()
 		{
 			const auto base = REL::Module::get().base();
-			const auto site = REL::Relocation<std::uintptr_t>{ REL::VariantID(62621, 63562, 0xB26450) }.address() + REL::Relocate<std::size_t>(0x25B, 0x256, 0x25B);
+			const auto update = REL::Relocation<std::uintptr_t>{ REL::VariantID(62621, 63562, 0xB26450) }.address();
+			const auto site = update + REL::Relocate<std::size_t>(0x25B, 0x256, 0x25B);
 			if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8) {
 				logger::error("ragdoll hook: +{:X} is not a call; not hooked", site - base);
 				return;
 			}
 			func = SKSE::GetTrampoline().write_call<5>(site, thunk);
 			logger::info("ragdoll hook at +{:X} (was calling +{:X})", site - base, func.address() - base);
+
+			if (REL::Module::IsVR()) {
+				return;  // the VR passive ragdoll site has no verified target
+			}
+
+			// the passive call: read in 1.5.97's code (SE id 57724 at +0x1B3) and 1.6.1170's (AE 58292 at +0x1AE, the same in
+			// 1.7.104); both start by returning when the driver has no ragdoll instance (+0x88) or it is off (+0xC6)
+			const auto other = update + REL::Relocate<std::size_t>(0x1B3, 0x1AE);
+			const auto want = REL::Relocation<std::uintptr_t>{ REL::RelocationID(57724, 58292) }.address();
+			if (*reinterpret_cast<const std::uint8_t*>(other) != 0xE8 ||
+				other + 5 + *reinterpret_cast<const std::int32_t*>(other + 1) != want) {
+				logger::error("passive ragdoll hook: +{:X} is not the call to +{:X}; not hooked", other - base, want - base);
+				return;
+			}
+			passive = SKSE::GetTrampoline().write_call<5>(other, thunkPassive);
+			logger::info("passive ragdoll hook at +{:X} (was calling +{:X})", other - base, passive.address() - base);
 		}
 	};
 
@@ -424,10 +479,17 @@ namespace
 	{
 		static std::uintptr_t thunk(RE::Actor* a_target, RE::HitData* a_hit)
 		{
+			const bool wasDead = a_target && a_target->IsDead();
+			std::uint64_t serial = 0;
 			if (core::Use c; c && a_target && a_hit) {
-				c->onHitData(a_target, a_hit);
+				serial = c.serial;
+				c->onHitData(a_target, a_hit, false, false);
 			}
-			return func(a_target, a_hit);  // whatever it returns passes through
+			const auto r = func(a_target, a_hit);  // whatever it returns passes through
+			if (core::Use c; c && serial == c.serial && a_target && a_hit) {
+				c->onHitData(a_target, a_hit, true, !wasDead && a_target->IsDead());
+			}
+			return r;
 		}
 		static inline std::uintptr_t (*func)(RE::Actor*, RE::HitData*){};
 
@@ -450,14 +512,20 @@ namespace
 
 		static bool thunk(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source)
 		{
-			const bool was = a_target && a_target->AsActorState()->IsStaggered();
-			t_inside = true;
+			bool probed = false;
+			std::uint64_t serial = 0;
+			if (core::Use c; c && a_target) {
+				serial = c.serial;
+				probed = c->beginStagger(a_target);
+			}
+			const bool was = !probed && a_target && a_target->AsActorState()->IsStaggered();
+			const bool alreadyInside = std::exchange(t_inside, true);
 			const bool r = func(a_target, a_magnitude, a_source);
-			t_inside = false;
+			t_inside = alreadyInside;
 			lastActor = a_target;
 			lastTick = GetTickCount64();
-			if (core::Use c; c && a_target) {
-				c->onStagger(a_target, a_magnitude, a_source, !was && a_target->AsActorState()->IsStaggered());
+			if (core::Use c; c && serial == c.serial && a_target) {
+				c->onStagger(a_target, a_magnitude, a_source, !was && a_target->AsActorState()->IsStaggered(), probed);
 			}
 			return r;
 		}
@@ -495,7 +563,7 @@ namespace
 					actor->GetGraphVariableFloat("staggerMagnitude", mag);
 					logger::info("graph stagger: {:08X} magnitude {:.2f}{}", actor->GetFormID(), mag, by ? " (player beside her)" : "");
 					if (core::Use c; c) {
-						c->onStagger(actor, mag, by, true);
+						c->onStagger(actor, mag, by, true, false);
 					}
 				}
 			}
@@ -689,7 +757,7 @@ namespace
 }
 
 SKSEPluginInfo(
-	.Version = REL::Version{ 0, 1, 0, 0 },
+	.Version = REL::Version{ 3, 1, 0, 0 },
 	.Name = "SkyrimDelirium"sv,
 	.Author = "Youcef"sv,
 	.RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)
@@ -711,7 +779,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	}
 	// CommonLib allocates the trampoline once (later requests are ignored): room for every hook (14 bytes each, the
 	// animation hook's extra call sites too) and the entry hooks' copied openings
-	SKSE::AllocTrampoline(512);
+	SKSE::AllocTrampoline(1024);
 	if (On(L"iAnimationHook")) {
 		UpdateAnimationInternal::Install();
 	}  // does nothing per frame until a body is active

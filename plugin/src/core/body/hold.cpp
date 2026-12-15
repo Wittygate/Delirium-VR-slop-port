@@ -61,8 +61,51 @@ namespace delirium
 			a.skyStaggerLeft -= a_dt;
 			a.skyStagger = a.skyStaggerLeft > 0.0f;
 		}
-		st->actorState2.staggered = 1;
+		if (!a.staggerProbe) {
+			st->actorState2.staggered = 1;
+		}
 		mh->unk2DC = std::max(mh->unk2DC, 0.5f);  // Skyrim counts it down and clears the flag at 0: kept topped up
+	}
+
+	bool Engine::BeginStagger(RE::Actor* a_target)
+	{
+		if (!a_target || !HoldsCombat(a_target)) {
+			return false;
+		}
+		auto act = FindActive(a_target);
+		if (!act) {
+			return false;
+		}
+		std::scoped_lock al(act->mtx);
+		if (!act->released && act->holding && !act->skyStagger) {
+			act->staggerProbe = true;
+			a_target->AsActorState()->actorState2.staggered = 0;
+			return true;
+		}
+		return false;
+	}
+
+	void Engine::EndStaggerProbe(RE::Actor* a_target, bool a_started)
+	{
+		auto act = FindActive(a_target);
+		if (!act) {
+			return;
+		}
+		std::scoped_lock al(act->mtx);
+		if (act->released) {
+			return;
+		}
+		act->staggerProbe = false;
+		if (!act->holding) {
+			return;
+		}
+		if (a_started) {
+			auto* mh = MiddleHigh(a_target);
+			act->skyStagger = true;
+			act->skyStaggerLeft = mh && mh->unk2DC > 0.0f ? mh->unk2DC : 0.5f;
+		} else {
+			a_target->AsActorState()->actorState2.staggered = 1;
+		}
 	}
 
 	void Engine::FreeCombat(Active& a)
@@ -71,6 +114,7 @@ namespace delirium
 			return;
 		}
 		a.holding = false;
+		a.staggerProbe = false;
 		SetHeld(a.heldActor, false);
 		a.heldActor = nullptr;
 		auto act = a.actor.get();

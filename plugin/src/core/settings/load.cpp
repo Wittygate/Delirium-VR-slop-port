@@ -150,6 +150,7 @@ namespace delirium
 		for (const auto& s : table) {
 			settings::Read(ini, s);
 		}
+		g_trace_.store(trace_, std::memory_order_relaxed);
 		LoadReactions(ini);
 
 		// a key no setting reads is a typo or an old name: say so (settings the mod dropped, which did nothing, quietly)
@@ -210,6 +211,18 @@ namespace delirium
 			{ "stand.stagger.light", "flinch" },
 			{ "stand.blast.light", "flinch" },
 			{ "stand.lethal", "shot:150, spin, headsnap, collapse" },
+			{ "stand.lethal.flop", "shot:0, headsnap" },
+			{ "death", "fight:30, stagger:30, knees:20, crawl:20" },
+			{ "death.head", "flop:60, knees:20, fight:20" },
+			{ "death.back", "knees:35, crawl:35, flop:20, stagger:10" },
+			{ "death.legs", "knees:40, crawl:40, stagger:20" },
+			{ "death.gut", "knees:40, stagger:30, crawl:15, fight:15" },
+			{ "die.fire", "shot:50, push, writhe:1, roll, amp:1.8, period:0.6, slump:0.7" },
+			{ "die.held.fire", "writhe:1, roll, amp:1.8, period:0.6, slump:0.7" },
+			{ "die.shock", "shot:30, push, shock, throes:0.8, slump:0.5, relax:95" },
+			{ "die.held.shock", "shock, throes:0.8, slump:0.5, relax:95" },
+			{ "die.frost", "shot:60, push, shiver, agony:0.3, slump:0.4, relax:45" },
+			{ "die.held.frost", "shiver, agony:0.3, slump:0.4, relax:45" },
 			{ "stand.shout.word1", "step" },
 			{ "stand.shout.word2", "step, push:2" },
 			{ "stand.shout.word3", "step, throw:9" },
@@ -222,8 +235,8 @@ namespace delirium
 			{ "fly.fire", "foetal:75, windmill:25, thrash" },
 			{ "downhit", "react, push:0.6" },
 			{ "downhit.melee", "react, push:0.6, time:0.8" },
-			{ "down.arrow", "writhe" },
-			{ "down.magic", "writhe" },
+			{ "down.arrow", "clutch:60, writhe:40" },
+			{ "down.magic", "clutch:40, writhe:60" },
 			{ "down.fire", "roll, amp:2.2, period:0.4" },
 			{ "down.shock", "writhe, amp:1.3, period:0.3, shock" },
 			{ "down.frost", "foetal, shiver" },
@@ -240,9 +253,9 @@ namespace delirium
 
 	void Engine::LoadReactions(const CSimpleIniA& ini)
 	{
-		rules_.clear();
+		std::unordered_map<std::string, Rule> next;
 		for (const auto& [k, v] : BuiltInRows()) {
-			rules_[k] = ParseRule(v);
+			next[k] = ParseRule(v);
 		}
 		CSimpleIniA::TNamesDepend keys;
 		ini.GetAllKeys("Reactions", keys);
@@ -253,21 +266,27 @@ namespace delirium
 			if (!IsRowKey(k.pItem)) {
 				continue;  // a setting (fHeavyOomph), not a row
 			}
-			rules_[key] = ParseRule(ini.GetValue("Reactions", k.pItem, ""));
+			next[key] = ParseRule(ini.GetValue("Reactions", k.pItem, ""));
 			++own;
 		}
-		for (const auto& [k, r] : rules_) {
+		for (const auto& [k, r] : next) {
 			for (const auto& n : UnknownBehaviours(r)) {
 				logger::warn("[Reactions] {}: unknown behaviour '{}'", k, n);
 			}
 		}
-		logger::info("reaction table: {} rows ({} from the ini)", rules_.size(), own);
+		const auto total = next.size();
+		{
+			std::unique_lock wl(rulesLock_);
+			rules_ = std::move(next);
+		}
+		logger::info("reaction table: {} rows ({} from the ini)", total, own);
 	}
 
 	std::vector<std::string> Engine::UnknownBehaviours(const Rule& a_rule)
 	{
 		static constexpr std::string_view kKnown[]{ "shot", "flinch", "step", "none", "spin", "headsnap", "collapse", "push", "burn", "shock", "chill", "catch",
-			"throw", "foetal", "windmill", "rollup", "highfall", "thrash", "tumble", "react", "time", "writhe", "roll", "still", "amp", "period", "shiver" };
+			"throw", "foetal", "windmill", "rollup", "highfall", "thrash", "tumble", "react", "time", "writhe", "roll", "still", "amp", "period", "shiver", "clutch", "agony", "throes", "slump", "relax", "wound",
+			"fight", "stagger", "knees", "crawl", "flop" };
 		std::vector<std::string> out;
 		for (const auto& [n, v] : a_rule.layers) {
 			if (std::find(std::begin(kKnown), std::end(kKnown), n) == std::end(kKnown)) {

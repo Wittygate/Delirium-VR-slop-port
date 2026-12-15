@@ -22,6 +22,7 @@ namespace delirium
 	//   throw <hex thrown> <hex target> [force]  stand the first NPC before the second, Skyrim's push into her (15), log what their bodies did
 	//   nodes <hex formid>       log every node of that NPC's 3D with its address (Cheat Engine breakpoints)
 	//   show on|off              her meshes read the finished pose (default) / the live bones (before/after check)
+	//   trace on|off             verbose per-frame / raw-hook trace logs and dev pose/trace/ragdoll files (default off)
 	//   status                   log what is active
 	//   settings reload|save|defaults   SkyrimDelirium.ini again / the live settings into it / every preset setting at default
 	//   preset load|save <name>  Presets\<name>.ini
@@ -106,13 +107,9 @@ namespace delirium
 			} else if (w[0] == "reset") {
 				// stand the NPC 150 units in front of the player, facing the player (a push sends her away from him)
 				if (auto* a = actor(1)) {
-					{
-						std::scoped_lock l(lock_);
-						for (std::size_t i = active_.size(); i-- > 0;) {
-							if (active_[i]->actor.get().get() == a) {
-								Release(i, "reset");
-							}
-						}
+					if (auto act = FindActive(a)) {
+						std::scoped_lock al(act->mtx);
+						ReleaseActive(*act, "reset");
 					}
 					auto*       player = RE::PlayerCharacter::GetSingleton();
 					const float h = player->GetAngleZ();
@@ -239,7 +236,7 @@ namespace delirium
 			} else if (w[0] == "bodies" && w.size() >= 3) {
 				if (auto* a = actor(2)) {
 					if (w[1] == "add") {
-						world::Collide();
+						world::Collide(ragdollCollide_);
 						world::Add(a, true);
 					} else if (w[1] == "remove") {
 						logger::info("world: {:08X} ragdoll {} Skyrim's world", a->GetFormID(), world::Remove(a) ? "out of" : "was not in");
@@ -270,6 +267,10 @@ namespace delirium
 				// her meshes read the finished pose (on, the default) or the live bones (off: as before body/show.cpp)
 				show_ = w[1] != "off";
 				logger::info("show: her meshes read {}", show_ ? "the finished pose" : "the live bones");
+			} else if (w[0] == "trace" && w.size() >= 2) {
+				trace_ = w[1] != "off";
+				g_trace_.store(trace_, std::memory_order_relaxed);
+				logger::info("trace: {}", trace_ ? "on" : "off");
 			} else if (w[0] == "nodes" && w.size() >= 2) {
 				// every node of that NPC's 3D with its address (for Cheat Engine write breakpoints on world, +0x7C)
 				if (auto* a = actor(1); a && a->Get3D(false)) {
@@ -288,11 +289,15 @@ namespace delirium
 					walk(walk, a->Get3D(false), 0);
 				}
 			} else if (w[0] == "status") {
-				std::scoped_lock l(lock_);
-				logger::info("status: ready {}, {} active", ready_, active_.size());
-				for (const auto& a : active_) {
+				const auto all = SnapshotActive();
+				logger::info("status: ready {}, {} active", ready_, all.size());
+				for (const auto& a : all) {
+					std::scoped_lock al(a->mtx);
+					if (a->released) {
+						continue;
+					}
 					auto act = a->actor.get();
-					logger::info("  {:08X}: age {:.1f} s, knocked {}, in ragdoll {}", act ? act->GetFormID() : 0, a->age, a->knockQueued,
+					logger::info("  {:08X}: age {:.1f} s, phase {}, in ragdoll {}", act ? act->GetFormID() : 0, a->age, Active::PhaseName(a->phase),
 						act && act->IsInRagdollState());
 				}
 			} else if (w[0] == "settings" && w.size() >= 2) {
@@ -358,8 +363,9 @@ namespace delirium
 		}
 		std::scoped_lock l(lock_);
 		if (a_key == releaseKey_) {
-			for (std::size_t i = active_.size(); i-- > 0;) {
-				Release(i, "release key");
+			for (auto& act : SnapshotActive()) {
+				std::scoped_lock al(act->mtx);
+				ReleaseActive(*act, "release key");
 			}
 			return;
 		}
@@ -367,14 +373,16 @@ namespace delirium
 			logger::info("push key: no living NPC under the crosshair (or selected in the console)");
 			return;
 		}
-		for (auto& a : active_) {
-			if (a->actor.get().get() == target) {
-				Push(*a, target);
+		if (auto act = FindActive(target)) {
+			std::scoped_lock al(act->mtx);
+			if (!act->released) {
+				Push(*act, target);
 				return;
 			}
 		}
-		if (Activate(target)) {
-			Push(*active_.back(), target);
+		std::unique_lock<std::recursive_mutex> al;
+		if (auto act = Activate(target, al)) {
+			Push(*act, target);
 		}
 	}
 
@@ -388,6 +396,9 @@ namespace delirium
 		dl.nm_agent_get_part_transform(a_act.agent, kChest, chest, q);
 		const float imp[3]{ push_ * d.x / len, push_ * d.y / len, 0.0f };
 		dl.nm_agent_apply_push(a_act.agent, chest, imp);
+		if (dl.nm_agent_helper_hit) {
+			dl.nm_agent_helper_hit(a_act.agent, 1);
+		}
 		a_act.calm = 0;
 		a_act.sincePush = 0;  // not age: SmoothRoot and the logs time themselves by age
 		a_act.blend = 1.0f;  // a new push mid fade-out takes the body back fully
