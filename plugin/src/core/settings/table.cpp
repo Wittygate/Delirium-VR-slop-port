@@ -53,6 +53,8 @@ namespace delirium
 				"The mod's own character (body, joints, muscles), relative to the game folder"),
 			S("Data", "sRig", rigPath_, "Data/SKSE/Plugins/SkyrimDelirium/skyrim_character_rig.txt", Advanced, kRestart, "Rig file",
 				"How the character maps onto the Skyrim skeleton, relative to the game folder"),
+			S("Data", "sHelper", helperPath_, "Data/SKSE/Plugins/SkyrimDelirium/skyrim_balance.helper", Advanced, kRestart, "Balance helper file",
+				"Optional trained balance helper network (.helper), relative to the game folder; ignored if missing"),
 
 			// [Test]
 			I("Test", "iPushKey", pushKey_, 0x41, kAny, Advanced, kNone, "Push key", "DirectX scan code of the test push on the NPC under the crosshair (0x41 = F7)"),
@@ -62,7 +64,10 @@ namespace delirium
 				"Hand back to Skyrim's animation once the NPC has caught their balance; a fallen body is held until Skyrim's get-up"),
 			B("Test", "bFollowAnimation", followAnimation_, true, Advanced, kNone, "Follow the animation",
 				"The body holds the NPC's live animation pose (guard up, gestures) instead of a fixed stance"),
+			B("Test", "bBalanceHelper", helperOn_, true, Advanced, P, "Trained balance helper",
+				"Uses the trained balance helper network (Data.sHelper) when present to steady stumbles, slopes and ice; toggle live to compare"),
 			B("Test", "bRecordPoses", recordPoses_, false, Advanced, kHidden, "Record poses", "Dev: the held pose each frame while standing, for fit-test"),
+			B("Test", "bTrace", trace_, false, Advanced, kHidden, "Trace logs and dumps", "Dev: verbose per-frame and raw-hook logs plus pose, trace CSV and ragdoll JSON files"),
 			B("Test", "bStandingLegs", standingLegs_, true, Advanced, kHidden, "Standing legs", "Dev: the legs hold the body's own stance, not the animation's"),
 			F("Test", "fCarrySpeed", carrySpeed_, 0.0, Range(0.0, 1.0), Advanced, kHidden, "Carried speed",
 				"Dev: share of her travel speed (running, walking) she keeps going into Delirium on the ground (0 = goes in still)"),
@@ -80,8 +85,8 @@ namespace delirium
 
 			// [Creatures]
 			B("Creatures", "bDraugr", draugr_, true, Reactions, P, "Draugr", "Draugr react as people do (their body is fitted to their own bones). Off: Skyrim's own reactions"),
-			B("Creatures", "bSkeletons", skeletons_, true, Reactions, P, "Skeletons (very experimental)", "Very experimental. Skeletons react as people do (fitted to their own bones). Off: Skyrim's own reactions"),
-			B("Creatures", "bFalmer", falmer_, true, Reactions, P, "Falmer (very experimental)", "Very experimental. Falmer stand hunched, which Delirium can't balance yet: only blows that put them down (throws, knockdowns, killing blows) are Delirium's, the rest stays Skyrim's. Off: Skyrim's own reactions"),
+			B("Creatures", "bSkeletons", skeletons_, false, Reactions, P, "Skeletons (very experimental)", "Very experimental. Skeletons react as people do (fitted to their own bones). Off: Skyrim's own reactions"),
+			B("Creatures", "bFalmer", falmer_, false, Reactions, P, "Falmer (very experimental)", "Very experimental. Falmer react as people do, balancing in their hunched stance (fitted to their own bones with turned joint limits). Off: Skyrim's own reactions"),
 
 			// [Arrows]
 			B("Arrows", "bShotReaction", arrows_, true, Reactions, P, "Arrows", "An arrow that hits a living NPC: Delirium's shot reaction (stumble, clutch the wound, catch their balance or fall)"),
@@ -128,9 +133,11 @@ namespace delirium
 			B("Bodies", "bCollide", bodies_, true, Reactions, P, "Bodies collide",
 				"NPCs' bodies are in Skyrim's physics world while they stand: a thrown or falling body stops against them, and a body "
 				"that hits one hard enough is a blow on them (the stand.bump row), from a ragdoll or from an NPC Delirium has stumbling"),
+			B("Bodies", "bRagdollCollide", ragdollCollide_, false, Advanced, P, "Ragdolls collide with each other",
+				"Knocked-down and dead bodies collide and stack with each other in Havok (off by default: ragdoll pileups can drop FPS in small spaces)"),
 			F("Bodies", "fSpeed", bodySpeed_, 2.5, Min(0.0), Strength, P | D, "Body strikes from",
 				"A ragdolled body is a blow on a standing NPC from this speed against them, m/s"),
-			F("Bodies", "fStumbleSpeed", stumbleSpeed_, 0.8, Min(0.0), Strength, P | D, "Stumble strikes from",
+			F("Bodies", "fStumbleSpeed", stumbleSpeed_, 1.2, Min(0.0), Strength, P | D, "Stumble strikes from",
 				"The same for an NPC Delirium has on their feet (a stagger into someone); they are pushed back as hard"),
 			F("Bodies", "fPush", bodyPush_, 12.0, Min(0.0), Strength, P, "Body push", "Push per m/s the body comes at them, N s"),
 			F("Bodies", "fMaxPush", bodyMaxPush_, 160.0, Min(0.0), Strength, P, "Body push at most", "A body's push at most, N s"),
@@ -180,6 +187,8 @@ namespace delirium
 			F("Down", "fWritheTime", writheTime_, 1.0, Min(0.0), Timing, P, "Writhe", "Knocked down, the NPC writhes this many s + the next x oomph (half for a blow)"),
 			F("Down", "fWritheAdd", writheAdd_, 1.2, Min(0.0), Timing, P | D, "Writhe per oomph", "Extra s of writhing for a harder hit"),
 			F("Down", "fFoetalChance", foetalChance_, 0.3, Range(0.0, 1.0), Reactions, P, "Curl up chance", "Chance the NPC curls up on the ground instead (when no down row decides)"),
+			F("Down", "fClutchChance", clutchChance_, 0.6, Range(0.0, 1.0), Reactions, P, "Clutch the wound chance",
+				"Hurt, chance the NPC clutches the wound on the ground instead, looking at the attacker, legs pushing (when no down row decides)"),
 
 			// [Hits]
 			F("Hits", "fDamageRef", damageRef_, 15.0, Min(0.1), Strength, P | D, "Damage at 1x", "A hit of this much damage pushes at 1x (arrows, spells, melee, staggers)"),
@@ -203,14 +212,14 @@ namespace delirium
 			F("Collision", "fHeight", colHeight_, 300.0, kAny, Advanced, kNone, "Above and below", "How far up and down, game units"),
 			I("Collision", "iMaxTriangles", colMaxTris_, 40000, Min(1000.0), Advanced, kNone, "Triangles at most", "The most world triangles taken (performance)"),
 
+			// [Performance]
+			I("Performance", "iMaxActive", maxActive_, 6, Range(1.0, 32.0), Advanced, kNone, "Active NPCs at most",
+				"Most NPCs simulated by Delirium at once (direct hits and deaths take priority over body-bump cascades)"),
+
 			// [Deaths]
 			B("Deaths", "bNoKillMoves", noKillMoves_, true, Reactions, P | kRestart, "No killmoves",
 				"Skyrim's killmoves off (a save keeps it: `set killmove to 1` brings them back)"),
 			B("Deaths", "bNoKillCams", noKillCams_, true, Reactions, P | kRestart, "No kill cams", "Kill cams off"),
-			F("Deaths", "fDyingTime", dyingTime_, 3.0, Range(0.0, 10.0), Timing, P, "Dying standing",
-				"Seconds a killed NPC may die standing in Delirium before the death goes through (0 = die at once)"),
-			B("Deaths", "bDieAtOnce", dieAtOnce_, true, Reactions, P, "Die at once",
-				"The killing blow kills at once; she stumbles on as Skyrim's ragdoll held to Delirium's pose (off = kept alive at 1 health until she collapses)"),
 			Pair(F("Deaths", "fCollapseAfterMin", collapseMin_, 0.8, Range(0.0, 10.0), Timing, P, "Collapses after (min)", "Dying standing: s the NPC fights to stay up, at least"), "Collapses after (s)"),
 			F("Deaths", "fCollapseAfterMax", collapseMax_, 1.6, AtLeast(collapseMin_), Timing, P, "Collapses after (max)", "And at most"),
 			F("Deaths", "fDyingHealth", dyingHealth_, 70.0, Range(0.0, 99.0), Strength, P, "Killing blow health",
@@ -222,6 +231,27 @@ namespace delirium
 			F("Deaths", "fDeathPush", deathPush_, 1.5, Range(0.0, 6.0), Strength, P, "Death push", "m/s away from the killer as the NPC dies (in place of Skyrim's lunge toward the killer)"),
 			F("Deaths", "fDeathMaxSpeed", deathMaxSpeed_, 6.0, Min(1.0), Strength, P | D, "Death speed cap", "m/s cap on any body as the NPC dies (Skyrim's death throws limbs at 17 m/s)"),
 			F("Deaths", "fShotTime", dyingReact_, 1.2, Range(0.0, 5.0), Timing, P | D, "Dying shot", "Seconds the dying shot (reaching for the wound, breaking the fall) plays before a writhe"),
+			F("Deaths", "fAgonyChance", agonyChance_, 0.5, Range(0.0, 1.0), Reactions, P, "Death agony chance",
+				"Chance the dying NPC lies clutching the wound first, looking at the killer, legs pushing weakly"),
+			Pair(F("Deaths", "fAgonyMin", agonyMin_, 1.5, Min(0.0), Timing, P | D, "Agony (min)", "Seconds of it, at least"), "Agony (s)"),
+			F("Deaths", "fAgonyMax", agonyMax_, 3.5, AtLeast(agonyMin_), Timing, P | D, "Agony (max)", "And at most"),
+			F("Deaths", "fThroesChance", throesChance_, 0.6, Range(0.0, 1.0), Reactions, P, "Leg spasms chance",
+				"Chance the legs kick and twitch as they give out, weaker each time"),
+			F("Deaths", "fSlumpChance", slumpChance_, 0.7, Range(0.0, 1.0), Reactions, P, "Slump chance",
+				"Chance the corpse lets go part by part (body and legs, then the arms, the head last) before going limp"),
+
+			// [Wounds]
+			B("Wounds", "bWounds", woundsOn_, true, Reactions, P, "Wounds stay",
+				"A hit on a leg, arm, the hips or the gut weakens it until it heals: she limps on a hurt leg, a hurt arm droops"),
+			F("Wounds", "fLegWound", legWound_, 0.45, Range(0.0, 1.0), Strength, P, "Leg wound", "A leg hit weakens that leg's muscles by this share (the hips: both legs, half)"),
+			F("Wounds", "fArmWound", armWound_, 0.45, Range(0.0, 1.0), Strength, P | D, "Arm wound", "An arm hit weakens that arm's muscles by this share"),
+			F("Wounds", "fGutWound", gutWound_, 0.3, Range(0.0, 1.0), Strength, P | D, "Gut wound", "A gut hit weakens the spine by this share: she folds over it"),
+			F("Wounds", "fMaxWound", maxWound_, 0.9, Range(0.0, 1.0), Strength, P | D, "Wound at most", "Wounds add up to this at most"),
+			F("Wounds", "fHealTime", healTime_, 120.0, Min(0.0), Timing, P, "Heal time", "Seconds a wound takes to heal"),
+
+			// [Environment]
+			B("Environment", "bReact", environment_, true, Reactions, P, "Environment reactions",
+				"Stumbling NPCs slump against walls, tip over low railings, teeter at cliff edges, roll down stairs/slopes and float in water"),
 
 			// [Reactions] (the rows themselves are read by LoadReactions)
 			F("Reactions", "fHeavyOomph", heavyOomph_, 0.5, Range(0.0, 1.01), Reactions, P | D, "Heavy from", "From this oomph a blow picks the 'heavy' rows"),

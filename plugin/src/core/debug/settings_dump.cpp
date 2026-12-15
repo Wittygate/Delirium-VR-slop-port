@@ -16,18 +16,22 @@ namespace delirium
 		s("Data.sGTAFile", fredPath_);
 		s("Data.sCharacter", buildPath_);
 		s("Data.sRig", rigPath_);
+		s("Data.sHelper", helperPath_);
 		i("Test.iPushKey", pushKey_);
 		i("Test.iReleaseKey", releaseKey_);
 		f("Test.fPush", push_);
 		b("Test.bAutoRelease", autoRelease_);
 		b("Test.bFollowAnimation", followAnimation_);
+		b("Test.bBalanceHelper", helperOn_);
 		b("Test.bRecordPoses", recordPoses_);
+		b("Test.bTrace", trace_);
 		b("Test.bStandingLegs", standingLegs_);
 		f("Test.fCarrySpeed", carrySpeed_);
 		b("Collision.bWorldCollision", collision_);
 		f("Collision.fRadius", colRadius_);
 		f("Collision.fHeight", colHeight_);
 		i("Collision.iMaxTriangles", static_cast<long long>(colMaxTris_));
+		i("Performance.iMaxActive", maxActive_);
 		b("Ragdoll.bTakeOver", takeOver_);
 		f("Ragdoll.fTorqueGain", gain_);
 		f("Ragdoll.fJointDamping", damp_);
@@ -48,10 +52,20 @@ namespace delirium
 		f("Deaths.fDeathPush", deathPush_);
 		f("Deaths.fDeathMaxSpeed", deathMaxSpeed_);
 		f("Deaths.fShotTime", dyingReact_);
-		f("Deaths.fDyingTime", dyingTime_);
-		b("Deaths.bDieAtOnce", dieAtOnce_);
 		f("Deaths.fCollapseAfterMin", collapseMin_);
 		f("Deaths.fCollapseAfterMax", collapseMax_);
+		f("Deaths.fAgonyChance", agonyChance_);
+		f("Deaths.fAgonyMin", agonyMin_);
+		f("Deaths.fAgonyMax", agonyMax_);
+		f("Deaths.fThroesChance", throesChance_);
+		f("Deaths.fSlumpChance", slumpChance_);
+		b("Wounds.bWounds", woundsOn_);
+		f("Wounds.fLegWound", legWound_);
+		f("Wounds.fArmWound", armWound_);
+		f("Wounds.fGutWound", gutWound_);
+		f("Wounds.fMaxWound", maxWound_);
+		f("Wounds.fHealTime", healTime_);
+		b("Environment.bReact", environment_);
 		f("Reactions.fHeavyOomph", heavyOomph_);
 		b("Arrows.bShotReaction", arrows_);
 		f("Arrows.fPush", arrowPush_);
@@ -73,6 +87,7 @@ namespace delirium
 		f("Bump.fPush", bumpPush_);
 		f("Bump.fRepeatAfter", bumpRepeat_);
 		b("Bodies.bCollide", bodies_);
+		b("Bodies.bRagdollCollide", ragdollCollide_);
 		f("Bodies.fSpeed", bodySpeed_);
 		f("Bodies.fStumbleSpeed", stumbleSpeed_);
 		f("Bodies.fPush", bodyPush_);
@@ -120,7 +135,9 @@ namespace delirium
 		f("Down.fWritheTime", writheTime_);
 		f("Down.fWritheAdd", writheAdd_);
 		f("Down.fFoetalChance", foetalChance_);
+		f("Down.fClutchChance", clutchChance_);
 
+		std::shared_lock         rl(rulesLock_);
 		std::vector<std::string> keys;
 		for (const auto& [k, r] : rules_) {
 			keys.push_back(k);

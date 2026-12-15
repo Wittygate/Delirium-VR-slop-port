@@ -67,20 +67,19 @@ namespace delirium
 				return;
 			}
 			std::scoped_lock l(lock_);
-			for (auto& a : active_) {
-				if (a->actor.get().get() == a_target) {
-					if (!a->death) {
-						Channel(*a, a_target, a_vel, a_kind);
-					}
-					return;
+			if (auto act = FindActive(a_target)) {
+				std::scoped_lock al(act->mtx);
+				if (!act->released && !act->death) {
+					Channel(*act, a_target, a_vel, a_kind);
 				}
+				return;
 			}
 			if (a_target->IsInRagdollState()) {
 				return;
 			}
 			// not in Delirium yet: each second of channel brings her in by chance (then every tick keeps her in, above).
 			// Ticks come ~0.15 s apart: the chance for the time since the last one (a fresh channel counts as one tick)
-			if (!a_sure && !Dying(a_target)) {
+			if (!a_sure && !DeadOnFeet(a_target)) {
 				const auto  now = std::chrono::steady_clock::now();
 				const auto  it = channelTick_.find(a_target->GetFormID());
 				const float dt = it == channelTick_.end() ? 0.15f :
@@ -96,8 +95,9 @@ namespace delirium
 				logger::info("{:08X}: {} channel brings her in ({:.0f} % a second)", a_target->GetFormID(), what, perSecond * 100.0f);
 			}
 			channelTick_.erase(a_target->GetFormID());
-			if (Activate(a_target)) {
-				Channel(*active_.back(), a_target, a_vel, a_kind);
+			std::unique_lock<std::recursive_mutex> al;
+			if (auto act = Activate(a_target, al)) {
+				Channel(*act, a_target, a_vel, a_kind);
 			}
 			return;
 		}
@@ -121,6 +121,7 @@ namespace delirium
 		b.push = arrowPush_ * scale * (1.0f + oomphPush_ * b.oomph) * Rand(1.0f, 1.17f);
 		if (hit) {
 			b.by = last.from.get();
+			b.sneak = (last.flags & static_cast<std::uint32_t>(RE::HitData::Flag::kSneakAttack)) != 0;
 		}
 		b.note = fmt::format("{:.0f} damage x{:.2f}, oomph {:.2f}", hit ? last.damage : 0.0f, scale, b.oomph);
 		if (hit && last.shout && a_kind != kArrow) {
@@ -152,9 +153,45 @@ namespace delirium
 		return std::clamp(std::pow(a_damage / damageRef_, damageExp_), damageMin_, damageMax_);
 	}
 
-	void Engine::OnHitData(RE::Actor* a_target, const RE::HitData& a_hit)
+	void Engine::OnHitData(RE::Actor* a_target, const RE::HitData& a_hit, bool a_after, bool a_killed)
 	{
 		if (!ready_ || a_target->IsPlayerRef()) {
+			return;
+		}
+		if (a_after) {
+			// post-ProcessHitData: Skyrim has applied difficulty scaling, armor, perks and KillImpl.
+			// Skip if this blow just killed her (DieOnFeet + StartShot plays the death) or if she is a ground corpse.
+			if (a_killed || (a_target->IsDead() && !DeadOnFeet(a_target))) {
+				return;
+			}
+			const auto src = a_hit.sourceRef.get();
+			auto*      srcBase = src ? src->GetBaseObject() : nullptr;
+			if (srcBase && srcBase->GetFormType() == RE::FormType::Explosion) {
+				return;
+			}
+			LastHit last;
+			if (!RecentHit(a_target->GetFormID(), 0.2f, last) || last.strike <= 0.0f) {
+				return;
+			}
+			Blow b;
+			b.what = "blow";
+			b.by = a_hit.aggressor.get();
+			b.at = last.at;
+			b.exact = last.exact;
+			b.dir = { last.strikeDir.x, last.strikeDir.y, last.strikeDir.z };
+			b.push = last.strike;
+			b.canStart = false;
+			b.melee = true;
+			b.sneak = a_hit.flags.any(RE::HitData::Flag::kSneakAttack);
+			b.type = kBlowMelee;
+			b.oomph = meleePush_ > 0.0f ? std::clamp((b.push / meleePush_ - meleeOomphFrom_) / (meleeOomphTo_ - meleeOomphFrom_), 0.0f, 1.0f) : 0.0f;
+			b.note = fmt::format("{:.0f} damage, {}{}{}", a_hit.totalDamage, a_hit.weapon ? a_hit.weapon->GetName() : "no weapon",
+				a_hit.flags.any(RE::HitData::Flag::kPowerAttack) ? ", power" : "", a_hit.flags.any(RE::HitData::Flag::kBash) ? ", bash" : "");
+			React(a_target, b);
+			return;
+		}
+		// match ProcessHitData's entry guard: ignore actors without AI process, in bleedout, or already dead on the ground
+		if (!a_target->GetActorRuntimeData().currentProcess || a_target->AsActorState()->IsBleedingOut() || (a_target->IsDead() && !DeadOnFeet(a_target))) {
 			return;
 		}
 		LastHit h;
@@ -180,34 +217,19 @@ namespace delirium
 		if (!blast) {
 			RecordHit(a_target->GetFormID(), h);
 		}
-		// a blow while Delirium has her (no stagger then: she is staggered already). Not the killing one: death plays that
-		if (h.strike > 0.0f && a_target->AsActorValueOwner()->GetActorValue(RE::ActorValue::kHealth) > a_hit.totalDamage) {
-			Blow b;
-			b.what = "blow";
-			b.by = a_hit.aggressor.get();
-			b.at = h.at;
-			b.exact = h.exact;
-			b.dir = { h.strikeDir.x, h.strikeDir.y, h.strikeDir.z };
-			b.push = h.strike;
-			b.canStart = false;
-			b.melee = true;
-			b.type = kBlowMelee;
-			b.oomph = meleePush_ > 0.0f ? std::clamp((b.push / meleePush_ - meleeOomphFrom_) / (meleeOomphTo_ - meleeOomphFrom_), 0.0f, 1.0f) : 0.0f;
-			b.note = fmt::format("{:.0f} damage, {}{}{}", a_hit.totalDamage, a_hit.weapon ? a_hit.weapon->GetName() : "no weapon",
-				a_hit.flags.any(RE::HitData::Flag::kPowerAttack) ? ", power" : "", a_hit.flags.any(RE::HitData::Flag::kBash) ? ", bash" : "");
-			React(a_target, b);
-		}
 		if (blast) {
 			Blast(a_target, a_hit, static_cast<RE::Explosion*>(src.get()), srcBase->As<RE::BGSExplosion>(), spellDamage, spellElement);
 		}
 		// trace: what Skyrim's hits carry, and the object it came from (a projectile, an explosion)
-		const auto by = a_hit.aggressor.get();
-		const auto  srcPos = src ? src->GetPosition() : RE::NiPoint3{};
-		logger::info("hitdata: {:08X} by {:08X} ('{}'), {:.0f} damage, stagger {:.2f}, flags {:X}, at {} ({:.0f} {:.0f} {:.0f}), dir {:.2f} {:.2f} {:.2f}; source {:08X} type {} '{}' at {:.0f} {:.0f} {:.0f}",
-			a_target->GetFormID(), by ? by->GetFormID() : 0, a_hit.weapon ? a_hit.weapon->GetName() : "", a_hit.totalDamage, a_hit.stagger, h.flags,
-			h.exact ? "on her" : "far", h.at.x, h.at.y, h.at.z, h.dir.x, h.dir.y, h.dir.z,
-			src ? src->GetFormID() : 0, srcBase ? static_cast<int>(srcBase->GetFormType()) : -1, srcBase ? srcBase->GetName() : "",
-			srcPos.x, srcPos.y, srcPos.z);
+		if (trace_) {
+			const auto by = a_hit.aggressor.get();
+			const auto srcPos = src ? src->GetPosition() : RE::NiPoint3{};
+			logger::info("hitdata: {:08X} by {:08X} ('{}'), {:.0f} damage, stagger {:.2f}, flags {:X}, at {} ({:.0f} {:.0f} {:.0f}), dir {:.2f} {:.2f} {:.2f}; source {:08X} type {} '{}' at {:.0f} {:.0f} {:.0f}",
+				a_target->GetFormID(), by ? by->GetFormID() : 0, a_hit.weapon ? a_hit.weapon->GetName() : "", a_hit.totalDamage, a_hit.stagger, h.flags,
+				h.exact ? "on her" : "far", h.at.x, h.at.y, h.at.z, h.dir.x, h.dir.y, h.dir.z,
+				src ? src->GetFormID() : 0, srcBase ? static_cast<int>(srcBase->GetFormType()) : -1, srcBase ? srcBase->GetName() : "",
+				srcPos.x, srcPos.y, srcPos.z);
+		}
 	}
 
 	void Engine::Blast(RE::Actor* a_target, const RE::HitData& a_hit, RE::Explosion* a_ex, RE::BGSExplosion* a_base, float a_spellDamage, int a_spellElement)
@@ -331,18 +353,17 @@ namespace delirium
 		return meleePush_ * kind * heft * DamageScale(a_target, a_hit.totalDamage) * Rand(0.85f, 1.2f);
 	}
 
-	void Engine::OnStagger(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source, bool a_started)
+	void Engine::OnStagger(RE::Actor* a_target, float a_magnitude, RE::Actor* a_source, bool a_started, bool a_probed)
 	{
-		// held upright her stagger flag is ours, so Skyrim's stagger returns at once and never "starts": Delirium plays it
-		const bool held = !a_started && a_magnitude > 0.0f && HoldsCombat(a_target);
-		if (!ready_ || !staggers_ || (!a_started && !held) || a_target->IsPlayerRef()) {
+		if (a_probed) {
+			EndStaggerProbe(a_target, a_started);
+		}
+		if (!ready_ || !staggers_ || !a_started || a_target->IsPlayerRef()) {
 			return;
 		}
-		// what Skyrim staggered with: after its perks and its cap of 1 (held: its graph never got this one)
+		// what Skyrim staggered with: after its immunity checks, perks and cap of 1
 		float mag = std::clamp(a_magnitude, 0.0f, 1.0f);
-		if (!held) {
-			a_target->GetGraphVariableFloat("staggerMagnitude", mag);
-		}
+		a_target->GetGraphVariableFloat("staggerMagnitude", mag);
 		// a frame later: a spell's or shout's hit event comes after its stagger, and with it who cast it
 		g_tasks->AddTask([h = a_target->GetHandle(), s = a_source ? a_source->GetHandle() : RE::ActorHandle{}, mag]() {
 			if (auto t = h.get()) {
@@ -438,9 +459,9 @@ namespace delirium
 
 	bool Engine::OnBump(RE::Actor* a_target, RE::Actor* a_bumper)
 	{
-		// on her feet only (Skyrim doesn't bump a ragdoll; a falmer's balance can't take a step): else Skyrim's stumble
+		// on her feet only (Skyrim doesn't bump a ragdoll): else Skyrim's stumble
 		if (!ready_ || !bumps_ || !Eligible(a_target, "bump", true) || a_target->IsInRagdollState() ||
-			a_target->AsActorState()->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal || Hunched(a_target)) {
+			a_target->AsActorState()->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal) {
 			return false;
 		}
 		// Skyrim bumps every frame the two touch: one push per run-in, the frames after it only keep its stumble off

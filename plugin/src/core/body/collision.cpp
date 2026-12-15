@@ -1,5 +1,6 @@
 #include "collision.h"
 
+#include <RE/B/bhkShape.h>
 #include <RE/H/hkpBroadPhase.h>
 #include <RE/H/hkpBroadPhaseCastCollector.h>
 #include <RE/H/hkpBvTreeShape.h>
@@ -93,6 +94,18 @@ namespace delirium
 			return std::isfinite(a.t.x) && std::isfinite(a.t.y) && std::isfinite(a.t.z) && std::abs(a.t.x) < 1e6f && std::abs(a.t.y) < 1e6f &&
 			       std::abs(a.t.z) < 1e6f;
 		}
+		// A child's collision layer. Called through the vtable: CommonLib declares GetCollisionFilterInfo (slot 4) as
+		// returning CFilter, and MSVC returns a class from a member function through a hidden pointer, so the call
+		// put a stack address where Havok reads the key (it returns a plain hkUint32 in eax) and every list shape faulted.
+		RE::COL_LAYER ChildLayer(const RE::hkpShapeContainer* a_c, RE::hkpShapeKey a_key)
+		{
+			using Fn = std::uint32_t (*)(const RE::hkpShapeContainer*, RE::hkpShapeKey);
+			const auto fn = (*reinterpret_cast<Fn* const*>(a_c))[4];
+			RE::CFilter f;
+			f.filter = fn(a_c, a_key);
+			return f.GetCollisionLayer();
+		}
+
 		bool ShapeOk(const RE::hkpShape* s)
 		{
 			return s && static_cast<std::uint32_t>(s->type) < static_cast<std::uint32_t>(Type::kTotal);
@@ -115,6 +128,44 @@ namespace delirium
 			}
 		}
 
+		// Map Skyrim Havok MATERIAL_ID to Delirium surface indices registered via nm_set_surface in engine.cpp:
+		// 0 default (stone/wood/dirt), 1 ice/glass, 2 snow/mud/sand/ash, 3 water/wet, 4 carpet/grass/cloth, 5 metal
+		std::uint8_t SurfaceOf(RE::MATERIAL_ID a_id)
+		{
+			using M = RE::MATERIAL_ID;
+			switch (a_id) {
+			case M::kIce:
+			case M::kIceForm:
+			case M::kGlass:
+			case M::kGlassStairs:
+				return 1;
+			case M::kSnow:
+			case M::kSnowStairs:
+			case M::kMud:
+			case M::kSand:
+			case M::kAsh:
+			case M::kGravel:
+				return 2;
+			case M::kWater:
+			case M::kWaterPuddle:
+				return 3;
+			case M::kCarpet:
+			case M::kGrass:
+			case M::kCloth:
+			case M::kDLC1DeerSkin:
+			case M::kDLC1SabreCatPelt:
+				return 4;
+			case M::kMetalLight:
+			case M::kMetalSolid:
+			case M::kMetalHeavy:
+			case M::kChainMetal:
+			case M::kChain:
+				return 5;
+			default:
+				return 0;
+			}
+		}
+
 		struct Gather
 		{
 			P            qmin, qmax;  // the query box, Havok space
@@ -123,6 +174,9 @@ namespace delirium
 			std::size_t  maxTris{};
 			Tris&        out;
 			GatherStats& st;
+			std::vector<P>                             faceBuf;  // reused across Hull planes
+			std::vector<std::vector<RE::hkpShapeKey>>  keyBufs;  // one per recursion depth, reused across BVTree/MOPP shapes
+			std::uint8_t                               curMat{ 0 };
 
 			bool Full() const { return out.Count() >= maxTris; }
 			bool Overlaps(P lo, P hi) const
@@ -145,6 +199,7 @@ namespace delirium
 					out.pos.insert(out.pos.end(), { m.x, m.y, m.z });
 				}
 				out.idx.insert(out.idx.end(), { base, base + 1, base + 2 });
+				out.mat.push_back(curMat);
 			}
 			// a triangle whose outward side is away from `inside`
 			void TriOut(P a, P b, P c, P inside)
@@ -235,7 +290,8 @@ namespace delirium
 				for (int k = 0; k < planes.size(); ++k) {
 					const P     nrm = Of(planes[k]);
 					const float d = planes[k].quad.m128_f32[3];
-					std::vector<P> face;
+					auto&       face = faceBuf;
+					face.clear();
 					for (const P& p : v) {
 						if (std::abs(Dot(nrm, p) + d) < eps) {
 							face.push_back(p);
@@ -269,14 +325,24 @@ namespace delirium
 				RE::hkpShapeBuffer buf;
 				auto               one = [&](RE::hkpShapeKey k) {
                     // a list's children carry their own layers (a mesh's triangles carry materials)
-                    if (parent->type == Type::kList && !StaticLayer(c->GetCollisionFilterInfo(k).GetCollisionLayer()) &&
-                        c->GetCollisionFilterInfo(k).GetCollisionLayer() != RE::COL_LAYER::kUnidentified) {
-                        ++st.skippedLayer;
-                        return;
+                    if (parent->type == Type::kList) {
+                        const auto layer = ChildLayer(c, k);
+                        if (!StaticLayer(layer) && layer != RE::COL_LAYER::kUnidentified) {
+                            ++st.skippedLayer;
+                            return;
+                        }
                     }
                     const auto* child = c->GetChildShape(k, buf);
                     if (ShapeOk(child)) {
+                        const std::uint8_t prevMat = curMat;
+                        if (parent->userData) {
+                            const auto mid = parent->userData->GetMaterialID(k);
+                            if (mid != RE::MATERIAL_ID::kNone) {
+                                curMat = SurfaceOf(mid);
+                            }
+                        }
                         Walk(child, x, depth + 1);
+                        curMat = prevMat;
                     }
 				};
 				if (keys) {
@@ -296,6 +362,16 @@ namespace delirium
 				if (depth > 12 || Full()) {
 					return;
 				}
+				const std::uint8_t prevMat = curMat;
+				if (s->userData && s->userData->materialID != RE::MATERIAL_ID::kNone) {
+					curMat = SurfaceOf(s->userData->materialID);
+				}
+				struct MatRestore
+				{
+					std::uint8_t& slot;
+					std::uint8_t  prev;
+					~MatRestore() { slot = prev; }
+				} restore{ curMat, prevMat };
 				++st.shapes;
 				{
 					RE::hkAabb a;  // the whole shape outside the query: nothing to do
@@ -380,7 +456,14 @@ namespace delirium
 						RE::hkAabb q;
 						q.min = Hk(lo);
 						q.max = Hk(hi);
-						std::vector<RE::hkpShapeKey> keys(16384);
+						const auto dIdx = static_cast<std::size_t>(std::max(depth, 0));
+						if (keyBufs.size() <= dIdx) {
+							keyBufs.resize(dIdx + 1);
+						}
+						auto& keys = keyBufs[dIdx];
+						if (keys.size() < 16384) {
+							keys.resize(16384);
+						}
 						const auto n = bv->QueryAabbImpl(q, keys.data(), static_cast<std::int32_t>(keys.size()));
 						Children(c, s, x, depth, keys.data(), std::min<std::size_t>(n, keys.size()));
 						return;
@@ -435,10 +518,21 @@ namespace delirium
 		}
 		const P c{ a_center.x * s, a_center.y * s, a_center.z * s };
 		const float r = a_radius * s, h = a_height * s;
-		Gather g{ c - P{ r, r, h }, c + P{ r, r, h }, P{ a_origin.x * s, a_origin.y * s, a_origin.z * s }, kUnit / s, a_maxTris, a_out, a_stats };
+		const std::size_t pre = std::min<std::size_t>(a_maxTris, 4096);
+		if (a_out.pos.capacity() < pre * 9) {
+			a_out.pos.reserve(pre * 9);
+		}
+		if (a_out.idx.capacity() < pre * 3) {
+			a_out.idx.reserve(pre * 3);
+		}
+		if (a_out.mat.capacity() < pre) {
+			a_out.mat.reserve(pre);
+		}
+		Gather g{ c - P{ r, r, h }, c + P{ r, r, h }, P{ a_origin.x * s, a_origin.y * s, a_origin.z * s }, kUnit / s, a_maxTris, a_out, a_stats, {}, {}, 0 };
 
 		RE::BSReadLockGuard lock(bhk->worldLock);
 		Collector           col;
+		col.found.reserve(256);
 		RE::hkAabb          box;
 		box.min = Hk(g.qmin);
 		box.max = Hk(g.qmax);
@@ -465,7 +559,12 @@ namespace delirium
 			}
 			++a_stats.bodies;
 			if (!WalkGuarded(&g, cd->shape, &x)) {
-				a_stats.unknown += " crash";
+				// trace: whose body it was (her geometry is missing from the snapshot)
+				const auto* ref = RE::TESHavokUtilities::FindCollidableRef(*cd);
+				const auto* base = ref ? ref->GetBaseObject() : nullptr;
+				a_stats.unknown += std::format(" crash[ref {:08X} base {:08X} '{}' layer {} shape type {}]", ref ? ref->GetFormID() : 0,
+					base ? base->GetFormID() : 0, base ? base->GetName() : "", std::to_underlying(cd->GetCollisionLayer()),
+					cd->shape ? std::to_underlying(cd->shape->type) : 0u);
 			}
 			if (g.Full()) {
 				break;

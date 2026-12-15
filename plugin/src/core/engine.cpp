@@ -105,6 +105,19 @@ namespace delirium
 		}
 		usingGta_ = gta;
 		dl.nm_set_task_param("NMShot_Standing", "*", "shotMaxSteps", static_cast<float>(maxSteps_));
+		if (dl.nm_set_carry_pushes) {
+			dl.nm_set_carry_pushes(1);
+		}
+		if (dl.nm_set_surface) {
+			// Surface material table matching body/collision.cpp SurfaceOf():
+			// 0 default (stone/wood/dirt), 1 ice/glass, 2 snow/mud/sand, 3 water/wet, 4 carpet/grass/cloth, 5 metal
+			dl.nm_set_surface(0, 1.00f, 0.10f);
+			dl.nm_set_surface(1, 0.28f, 0.14f);
+			dl.nm_set_surface(2, 0.65f, 0.04f);
+			dl.nm_set_surface(3, 0.35f, 0.06f);
+			dl.nm_set_surface(4, 1.25f, 0.04f);
+			dl.nm_set_surface(5, 0.78f, 0.22f);
+		}
 		build_ =dl.nm_build_from_character(text.c_str());
 		if (!build_) {
 			logger::error("body {}: {}", buildPath_, LastError());
@@ -145,6 +158,14 @@ namespace delirium
 			logger::error("rig {}: {} parts, want 21", rigPath_, n);
 			return false;
 		}
+		if ((!REL::Module::IsVR() || helperOn_) && !helperPath_.empty() && std::filesystem::exists(helperPath_) && dl.nm_helper_load) {
+			helper_ = dl.nm_helper_load(helperPath_.c_str());
+			if (helper_) {
+				logger::info("balance helper loaded: {} ({})", helperPath_, helperOn_ ? "on" : "off");
+			} else {
+				logger::warn("balance helper {}: {}", helperPath_, LastError());
+			}
+		}
 		ready_ = true;
 		if (auto* ui = RE::UI::GetSingleton(); ui && !g_loadSinkOn) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(&g_loadSink);
@@ -161,7 +182,7 @@ namespace delirium
 		};
 		vrAfterAnimation_ = on(L"iCoreAfterAnimation");
 		vrMeet_ = on(L"iCoreMeet");
-		vrMeetOthers_ = on(L"iCoreMeetOthers");
+		vrMeetOthers_ = on(L"iCoreMeetOthers", REL::Module::IsVR() ? 0 : 1);
 		vrMeetStrikes_ = on(L"iCoreMeetStrikes");
 		// VR: off unless asked for. It crashed Skyrim VR on load with PLANCK (which keeps nearby NPCs' ragdolls in the
 		// world anyway); cause not found yet
@@ -172,15 +193,21 @@ namespace delirium
 			HookArrows();
 		}
 		HookPresent();
-		if (on(L"iCoreNoKillMoves")) {
-			NoKillMoves();
+		// Leave get-up blending and heading to Skyrim on VR.
+		if (!REL::Module::IsVR()) {
+			HookGetUp();
 		}
+		NoKillMoves();
 		logger::info("ready: {} on body {}, rig {} (build faces {:.2} rad)", usingGta_ ? fredPath_ : std::string("own character"), buildPath_, rigPath_, rigYaw_);
 		return true;
 	}
 
 	void Engine::NoKillMoves()
 	{
+		// Preserve the game's killmove global and camera settings on VR, including after a load.
+		if (REL::Module::IsVR()) {
+			return;
+		}
 		// Skyrim.esm's KillMove global (the engine checks it before any paired kill), the kill cam's odds, and the
 		// VATS-style kill camera. Saved games keep the global: `set killmove to 1` in the console brings them back
 		std::string done;
@@ -223,24 +250,120 @@ namespace delirium
 			return;
 		}
 		std::scoped_lock l(lock_);  // the menu calls this on the render thread
+		if (has("Test.bTrace")) {
+			g_trace_.store(trace_, std::memory_order_relaxed);
+		}
+		if (has("Test.bBalanceHelper") && dl.nm_agent_set_helper) {
+			const NmHelper* h = helperOn_ ? helper_ : nullptr;
+			for (auto& act : SnapshotActive()) {
+				std::scoped_lock al(act->mtx);
+				if (!act->released && act->agent) {
+					dl.nm_agent_set_helper(act->agent, h);
+				}
+			}
+			logger::info("balance helper {}", h ? "enabled" : (helper_ ? "disabled" : "unavailable (no file loaded)"));
+		}
 		if (has("Hits.iMaxSteps")) {
 			dl.nm_set_task_param("NMShot_Standing", "*", "shotMaxSteps", static_cast<float>(maxSteps_));
+		}
+		if (std::ranges::any_of(a_names, [](const std::string& n) { return n.rfind("Collision.", 0) == 0; })) {
+			ClearWorldCache();
+		}
+		if (has("Bodies.bRagdollCollide") && world::Changed()) {
+			g_tasks->AddTask([]() {
+				if (world::Changed()) {
+					world::Collide(Engine::Get().ragdollCollide_);
+				}
+			});
 		}
 		if ((has("Deaths.bNoKillMoves") && noKillMoves_) || (has("Deaths.bNoKillCams") && noKillCams_)) {
 			NoKillMoves();  // turned off again only by a new game start (a save keeps the KillMove global)
 		}
 	}
 
+	std::shared_ptr<Engine::Active> Engine::FindActive(RE::Actor* a_actor) const
+	{
+		if (!a_actor || g_count.load(std::memory_order_relaxed) == 0) {
+			return nullptr;
+		}
+		std::shared_lock rl(activeMapLock_);
+		const auto       it = activeById_.find(a_actor->GetFormID());
+		if (it == activeById_.end()) {
+			return nullptr;
+		}
+		return it->second->actor.get().get() == a_actor ? it->second : nullptr;
+	}
+
+	std::vector<std::shared_ptr<Engine::Active>> Engine::SnapshotActive() const
+	{
+		std::vector<std::shared_ptr<Active>> out;
+		std::shared_lock                     rl(activeMapLock_);
+		out.reserve(activeById_.size());
+		for (const auto& [id, act] : activeById_) {
+			out.push_back(act);
+		}
+		return out;
+	}
+
+	bool Engine::IsSkipped(RE::FormID a_id) const
+	{
+		if (g_skip.load(std::memory_order_relaxed) == 0) {
+			return false;
+		}
+		std::scoped_lock sl(skipLock_);
+		return skip_.contains(a_id);
+	}
+
+	void Engine::MarkSkipped(RE::FormID a_id)
+	{
+		std::scoped_lock sl(skipLock_);
+		skip_.insert(a_id);
+		g_skip = static_cast<int>(skip_.size());
+	}
+
+	void Engine::UnmarkSkipped(RE::FormID a_id)
+	{
+		std::scoped_lock sl(skipLock_);
+		skip_.erase(a_id);
+		g_skip = static_cast<int>(skip_.size());
+	}
+
+	void Engine::ClearWorldCache()
+	{
+		std::scoped_lock wl(worldCacheLock_);
+		worldCache_.clear();
+	}
+
 	void Engine::ReleaseAll(const char* a_why)
 	{
-		KillHeld(a_why);
 		std::scoped_lock l(lock_);
-		heldDied_.clear();
-		while (!active_.empty()) {
-			Release(active_.size() - 1, a_why);
+		for (auto& act : SnapshotActive()) {
+			std::scoped_lock al(act->mtx);
+			ReleaseActive(*act, a_why);
 		}
-		skip_.clear();
-		g_skip = 0;
+		{
+			std::scoped_lock sl(skipLock_);
+			skip_.clear();
+			g_skip = 0;
+			releasedAt_.clear();
+		}
+		{
+			std::scoped_lock wl(woundsLock_);
+			wounds_.clear();
+		}
+		ClearWorldCache();
+		noFallBody_.clear();
+		channelTick_.clear();
+		{
+			std::scoped_lock bl(bumpLock_);
+			bumpAt_.clear();
+		}
+		{
+			std::scoped_lock ml(meetLock_);
+			struckAt_.clear();
+			lookedAt_.clear();
+			busyAt_.clear();
+		}
 	}
 
 	void Engine::Shutdown()
@@ -250,14 +373,24 @@ namespace delirium
 			g_loadSinkOn = false;
 		}
 		UnhookArrows();
-		KillHeld("core unloading");
 		std::scoped_lock l(lock_);
-		while (!active_.empty()) {
-			Release(active_.size() - 1, "core unloading");
+		for (auto& act : SnapshotActive()) {
+			std::scoped_lock al(act->mtx);
+			ReleaseActive(*act, "core unloading");
 		}
+		ClearWorldCache();
 		world::Leave();
 		UnhookUpdate3D();
 		UnhookPresent();
+		if (!REL::Module::IsVR()) {
+			UnhookGetUp();
+		}
+		if (helper_) {
+			if (dl.nm_helper_destroy) {
+				dl.nm_helper_destroy(helper_);
+			}
+			helper_ = nullptr;
+		}
 		if (build_) {
 			dl.nm_build_destroy(build_);
 			build_ = nullptr;
@@ -268,16 +401,17 @@ namespace delirium
 
 	bool Engine::Busy() { return g_count.load(std::memory_order_relaxed) != 0; }
 
+	bool Engine::AtActiveCap() const { return maxActive_ > 0 && g_count.load(std::memory_order_relaxed) >= maxActive_; }
+
 	bool Engine::KeepsDown(RE::Actor* a_actor)
 	{
-		std::scoped_lock l(lock_);
-		for (auto& p : active_) {
-			if (p->actor.get().get() == a_actor) {
-				// fallen and not yet settled: Delirium owns the body, Skyrim must not start its get-up
-				return p->knockQueued;
-			}
+		auto act = FindActive(a_actor);
+		if (!act) {
+			return false;
 		}
-		return false;
+		std::scoped_lock al(act->mtx);
+		// fallen and not yet settled: Delirium owns the body, Skyrim must not start its get-up
+		return !act->released && act->HasKnock();
 	}
 
 }

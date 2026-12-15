@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SkyrimDelirium VERSION 0.1.0 LANGUAGES CXX)
+project(SkyrimDelirium VERSION 3.1.0 LANGUAGES CXX)
 
 # C++23 + dynamic CRT to match CommonLibSSE-NG (vcpkg triplet x64-windows-static-md).
 set(CMAKE_CXX_STANDARD 23)
@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 
-# AE only (1.6.x). CommonLib checkout shared with SkyFluid; Delirium's C header from the Delirium checkout
+# CommonLib provides the Skyrim runtime types. The physics checkout provides Delirium's C header
 # (the DLL is loaded at runtime, nothing links against it).
 # Where they are: paths.local.json at the repo root (copy paths.example.json), else -D on the command line,
 # else extern/ next to plugin/.
@@ -55,9 +55,9 @@ add_library(SkyrimDeliriumCore SHARED
 	src/core/core.cpp src/core/engine.cpp src/core/hooks.cpp src/core/vrmods.cpp src/core/settings/table.cpp src/core/settings/load.cpp
 	src/core/settings/live.cpp src/core/settings/save.cpp src/core/menu/menu.cpp src/core/menu/reactions.cpp
 	src/core/reactions/hits.cpp src/core/reactions/rules.cpp src/core/reactions/react.cpp src/core/reactions/dying.cpp src/core/reactions/bodies.cpp
-	src/core/reactions/falls.cpp
+	src/core/reactions/deathstyle.cpp src/core/reactions/env.cpp src/core/reactions/falls.cpp src/core/reactions/ground.cpp src/core/reactions/wounds.cpp
 	src/core/body/takeover.cpp src/core/body/update.cpp src/core/body/calibrate.cpp src/core/body/drive.cpp src/core/body/skyrim_body.cpp
-	src/core/body/collision.cpp src/core/body/show.cpp src/core/body/fit.cpp src/core/body/world.cpp src/core/body/hold.cpp
+	src/core/body/collision.cpp src/core/body/show.cpp src/core/body/fit.cpp src/core/body/world.cpp src/core/body/contacts.cpp src/core/body/hold.cpp
 	src/core/debug/commands.cpp src/core/debug/trace.cpp src/core/debug/settings_dump.cpp src/core/debug/throw.cpp)
 # offline settings check (tools\check-settings.ps1): built only when asked for
 add_executable(SettingsCheck EXCLUDE_FROM_ALL tests/settings_check.cpp
